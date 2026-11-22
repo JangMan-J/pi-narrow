@@ -121,10 +121,6 @@ export default function piNarrow(pi: ExtensionAPI) {
 	let registeredFingerprint: string | undefined;
 
 	const openStore = () => (store ??= new NarrowArtifactStore(defaultArtifactsDbPath()));
-	const setRecallActive = (on: boolean) => {
-		const active = pi.getActiveTools().filter((n) => n !== "recall");
-		pi.setActiveTools(on ? [...active, "recall"] : active);
-	};
 	const isNarrowSelected = (ctx: ExtensionContext) => ctx.model?.provider === VIRTUAL_PROVIDER && ctx.model.id === VIRTUAL_ID;
 
 	const resolveTarget = (ctx: ExtensionContext): Model<Api> | undefined => {
@@ -203,7 +199,6 @@ export default function piNarrow(pi: ExtensionAPI) {
 		const target = resolveTarget(ctx);
 		if (config.enabled) {
 			if (target) register(target);
-			if (isNarrowSelected(ctx)) setRecallActive(true);
 		} else {
 			unregister();
 		}
@@ -259,11 +254,11 @@ export default function piNarrow(pi: ExtensionAPI) {
 		return result;
 	});
 
-	// Not active by default: installed globally, it must not appear in sessions that never use /narrow.
+	// Always declared while the extension is loaded: changing the tool set mid-session rewrites the request's
+	// tool list and invalidates the prompt cache, so on/off must never touch it.
 	pi.registerTool({
 		name: "recall",
 		label: "Recall",
-		defaultActive: false,
 		description:
 			"Read lines or search inside a spilled tool output by its ref (shown as ref:<hash>). Use startLine/endLine for a range or query for matching lines with context.",
 		promptSnippet: "recall(ref, startLine?, endLine?, query?) - read part of a spilled tool output",
@@ -495,7 +490,6 @@ export default function piNarrow(pi: ExtensionAPI) {
 					register(target as Model<Api>);
 					const vm = ctx.modelRegistry.find(VIRTUAL_PROVIDER, VIRTUAL_ID);
 					if (!vm || !(await pi.setModel(vm))) return say("Could not select narrow/active.", "error");
-					setRecallActive(true);
 					return say(`narrow on → ${target.provider}/${target.id}`);
 				}
 				case "off": {
@@ -505,7 +499,6 @@ export default function piNarrow(pi: ExtensionAPI) {
 					stage.clear();
 					const target = resolveTarget(ctx);
 					if (target && isNarrowSelected(ctx)) await pi.setModel(target);
-					setRecallActive(false);
 					unregister();
 					return say("narrow off");
 				}

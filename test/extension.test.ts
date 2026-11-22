@@ -123,6 +123,7 @@ function setup(config: Record<string, unknown>) {
 		},
 		getActiveTools: () => activeTools,
 		setActiveTools: (names: string[]) => {
+			calls.push("setActiveTools");
 			activeTools = names;
 		},
 	};
@@ -198,16 +199,16 @@ function setup(config: Record<string, unknown>) {
 const settle = () => new Promise((r) => setTimeout(r, 25));
 
 describe("extension on/off", () => {
-	it("declares recall only while narrow is on", async () => {
+	it("never changes the tool set, so the prompt cache survives on/off", async () => {
 		const h = setup({ lastTarget: undefined });
 		h.ctx.model = { provider: "p", id: "m", api: "x", contextWindow: 1_000_000, maxTokens: 8_000, reasoning: false };
-		expect(h.activeTools()).toEqual(["read", "bash"]); // installed but idle: no recall in the declared tools
-
-		expect(await h.run("on")).toContain("narrow on → p/m");
-		expect(h.activeTools()).toEqual(["read", "bash", "recall"]);
-
+		await h.fire("session_start");
+		const before = [...h.activeTools()];
+		await h.run("on");
+		expect(h.activeTools()).toEqual(before);
 		await h.run("off");
-		expect(h.activeTools()).toEqual(["read", "bash"]);
+		expect(h.activeTools()).toEqual(before);
+		expect(h.calls).not.toContain("setActiveTools");
 	});
 });
 
@@ -218,16 +219,15 @@ describe("narrow off is no extension", () => {
 		await h.fire("session_shutdown");
 		expect(h.calls).not.toContain("register");
 		expect(h.calls).not.toContain("appendEntry");
-		expect(h.activeTools()).toEqual(["read", "bash"]);
+		expect(h.calls).not.toContain("setActiveTools");
 	});
 
-	it("/narrow off removes the virtual model and the recall tool", async () => {
+	it("/narrow off removes the virtual model", async () => {
 		const h = setup({});
 		await h.fire("session_start");
 		expect(h.calls).toContain("register");
 		await h.run("off");
 		expect(h.calls).toContain("unregister");
-		expect(h.activeTools()).not.toContain("recall");
 		// off then shutdown: a session that never accumulated ledger state writes no entry
 		await h.fire("session_shutdown");
 		expect(h.calls).not.toContain("appendEntry");
