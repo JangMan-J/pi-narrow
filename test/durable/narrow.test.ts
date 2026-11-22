@@ -1,0 +1,203 @@
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import {
+	createModels,
+	fauxAssistantMessage,
+	fauxProvider,
+	fauxToolCall,
+	type Message,
+	type TranscriptContext,
+} from "@earendil-works/pi-ai";
+import { withVirtualModelRouting } from "@earendil-works/pi-ai/virtual-models";
+import {
+	createRegistry,
+	defineExtension,
+	defineTool,
+	Harness,
+	MemoryStorage,
+	ResetEntry,
+	ToolResultEntry,
+	UsageDoc,
+} from "@earendil-works/pi-durable";
+import { BatonStateDoc } from "@earendil-works/pi-durable/virtual-models";
+import { obj, str } from "@earendil-works/pi-schema";
+import { describe, expect, it } from "vitest";
+import { narrowDurable } from "../../durable.ts";
+import { sha256Hex, swapErrorPct } from "../../src/engine/index.ts";
+
+const ctx = BACKGROUND_CONTEXT;
+// The faux provider reports usage as ceil(prompt chars / 4); it ignores any usage a test scripts. So context
+// grows by real message size: ~6k tokens per FILLER message.
+const FILLER = "x".repeat(24_000);
+const BIG = "x".repeat(120_000); // ~30k tokens in one message
+
+const text = (m: Message | undefined): string => {
+	if (!m) return "";
+	if (typeof m.content === "string") return m.content;
+	return (m.content as Array<{ type: string; text?: string }>).map((b) => (b.type === "text" ? (b.text ?? "") : "")).join("\n");
+};
+const isBaton = (c: TranscriptContext) => JSON.stringify(c.messages).includes("tight conversational baton digest");
+
+async function setup(config: Record<string, unknown>, extraTools: unknown[] = []) {
+	const faux = fauxProvider({ provider: "p", models: [{ id: "m1", contextWindow: 1_000_000, maxTokens: 8_000 }] });
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const target = models.getModel("p", "m1")!;
+
+	const narrow = narrowDurable({
+		target,
+		dbPath: ":memory:",
+		config: { softCeilingTokens: 16_000, hardCeilingTokens: 60_000, keepRecentTokens: 4_000, batonModel: "same", ...config },
+	});
+	const routed = withVirtualModelRouting(models, { models: [narrow.virtualModel] });
+	const registry = createRegistry();
+	registry.install(narrow.extension);
+	if (extraTools.length > 0) registry.install(defineExtension({ name: "app-tools", tools: extraTools as never }));
+
+	return { faux, routed, registry, narrow, wires: [] as TranscriptContext[], helperCalls: { n: 0 } };
+}
+
+/** Each non-helper request gets the next scripted reply; the baton helper is answered by prompt content. */
+function scripted(s: Awaited<ReturnType<typeof setup>>, replies: Array<() => ReturnType<typeof fauxAssistantMessage>>) {
+	let n = 0;
+	const respond = (c: TranscriptContext) => {
+		if (isBaton(c)) {
+			s.helperCalls.n += 1;
+			return fauxAssistantMessage("- the user is migrating a sliding window onto pi-durable");
+		}
+		s.wires.push(c);
+		return replies[Math.min(n++, replies.length - 1)]!();
+	};
+	s.faux.setResponses(Array.from({ length: 60 }, () => respond));
+}
+
+const settle = () => new Promise((r) => setTimeout(r, 60));
+
+async function send(root: Awaited<ReturnType<Harness["root"]>>, content: string) {
+	await (await root.submit({ type: "input", content }, ctx)).wait(ctx);
+	await root.waitForIdle(ctx);
+}
+
+const history = async (root: Awaited<ReturnType<Harness["root"]>>) => (await root.entries({ order: "ascending" }, 200, undefined, ctx)).items;
+
+describe("pi-narrow on pi-durable", () => {
+	it("prepares a baton at the soft ceiling and swaps at a later run start with one atomic reset", async () => {
+		const s = await setup({ keepTail: true });
+		let reply = 0;
+		scripted(s, [() => fauxAssistantMessage(`REPLY-${++reply} ${FILLER}`)]);
+
+		const harness = await Harness.open(new MemoryStorage(), { models: s.routed, registry: s.registry }, ctx);
+		harness.resume();
+		const root = await harness.root(ctx, { agent: { model: s.narrow.selection } });
+
+		await send(root, `UNO ${FILLER}`); // prompt ~6k
+		await send(root, `DOS ${FILLER}`); // prompt ~18k: over the soft ceiling
+		expect(s.narrow.inspect(root.id).lastUsageTokens).toBeGreaterThan(16_000);
+
+		await send(root, `TRES ${FILLER}`); // run start sees >=soft: the helper starts in the background
+		await settle();
+		expect(s.narrow.inspect(root.id).note).toMatch(/^ready/);
+		expect(s.helperCalls.n).toBe(1);
+
+		await send(root, `CUATRO ${FILLER}`); // run start: the staged baton lands as one reset
+
+		// the fourth request: anchor first, then the handoff, then only what the digest does not cover
+		const wire = s.wires[3]!.messages;
+		const users = wire.filter((m) => m.role === "user").map(text);
+		expect(users[0]).toContain("UNO"); // anchorUser0: the first user message never changes
+		expect(users[1]).toContain("Conversational Prose Digest");
+		expect(users[1]).toContain("migrating a sliding window onto pi-durable");
+		expect(users.at(-1)).toContain("CUATRO");
+		expect(users.some((u) => u.startsWith("DOS"))).toBe(false); // aged out into the digest
+		expect(users.some((u, i) => i > 0 && u.startsWith("UNO"))).toBe(false);
+		expect(wire.some((m) => m.role === "assistant" && text(m).startsWith("REPLY-3"))).toBe(true); // the verbatim tail
+		expect(wire.some((m) => m.role === "assistant" && text(m).startsWith("REPLY-1"))).toBe(false);
+
+		// persisted in the substrate: epoch, anchor, summary, and exactly one ResetEntry
+		const baton = await harness.snapshot(BatonStateDoc, root.id, ctx);
+		expect(baton?.epoch).toBe(1);
+		expect(text(baton?.anchorUser0 as never)).toContain("UNO");
+		expect(baton?.handoffSummary).toContain("Mechanical Ledger");
+		expect((await history(root)).filter((e) => ResetEntry.is(e))).toHaveLength(1);
+
+		// helper spend is attributed in the usage ledger, not hidden
+		const usageDoc = await harness.snapshot(UsageDoc, root.id, ctx);
+		expect(Object.keys(usageDoc?.sidecars ?? {}).some((k) => k.startsWith("baton:"))).toBe(true);
+
+		// the prediction is checked against what the provider reported for the first request after the swap
+		const probe = s.narrow.inspect(root.id).probe!;
+		expect(probe.epoch).toBe(1);
+		expect(probe.actual).toBeGreaterThan(0);
+		expect(Math.abs(swapErrorPct(probe)!)).toBeLessThanOrEqual(10);
+		expect(probe.estimated).toBeLessThan(s.narrow.inspect(root.id).lastUsageTokens! + 12_000); // not the pre-swap size
+
+		await harness.close(ctx);
+		s.narrow.close();
+	});
+
+	it("a burst past the hard ceiling swaps with zero helper calls", async () => {
+		const s = await setup({ keepTail: false, softCeilingTokens: 16_000, hardCeilingTokens: 28_000 });
+		scripted(s, [() => fauxAssistantMessage("ok")]);
+
+		const harness = await Harness.open(new MemoryStorage(), { models: s.routed, registry: s.registry }, ctx);
+		harness.resume();
+		const root = await harness.root(ctx, { agent: { model: s.narrow.selection } });
+
+		await send(root, `UNO ${BIG}`); // one ~30k-token prompt: past the hard ceiling
+		await send(root, "DOS short"); // run start: deterministic fallback swap
+
+		const users = s.wires[1]!.messages.filter((m) => m.role === "user").map(text);
+		expect(users[0]).toContain("UNO");
+		expect(users[1]).toContain("burst-fallback");
+		expect(users.at(-1)).toContain("DOS");
+		expect(s.helperCalls.n).toBe(0);
+		const usageDoc = await harness.snapshot(UsageDoc, root.id, ctx);
+		expect(Object.keys(usageDoc?.sidecars ?? {}).some((k) => k.startsWith("baton:"))).toBe(false);
+		expect((await harness.snapshot(BatonStateDoc, root.id, ctx))?.epoch).toBe(1);
+
+		await harness.close(ctx);
+		s.narrow.close();
+	});
+
+	it("spills a big read before it commits, stages the text for the next request, and recall returns exact lines", async () => {
+		const bigFile = Array.from({ length: 400 }, (_, i) => (i % 80 === 0 ? `export function fn${i}() {` : `  return ${i}; // ${"y".repeat(40)}`)).join("\n");
+		const ref = sha256Hex(bigFile).slice(0, 12);
+		const read = defineTool({
+			name: "read",
+			description: "Read a file",
+			parameters: obj({ path: str() }),
+			execute: async () => ({ output: [{ type: "text", text: bigFile }] }),
+		});
+		const s = await setup({}, [read]);
+		scripted(s, [
+			() => fauxAssistantMessage([fauxToolCall("read", { path: "src/big.ts" })], { stopReason: "toolUse" }),
+			() => fauxAssistantMessage([fauxToolCall("recall", { ref, startLine: 81, endLine: 82 })], { stopReason: "toolUse" }),
+			() => fauxAssistantMessage("done"),
+		]);
+
+		const harness = await Harness.open(new MemoryStorage(), { models: s.routed, registry: s.registry }, ctx);
+		harness.resume();
+		const root = await harness.root(ctx, { agent: { model: s.narrow.selection } });
+		await send(root, "read the file");
+
+		const results = (await history(root)).filter((e) => ToolResultEntry.is(e));
+		const readResult = text(results[0]?.model?.[0]);
+		expect(readResult.length).toBeLessThan(bigFile.length / 4); // history holds the preview, never the 400 lines
+		expect(readResult).toContain(`ref:${ref}`);
+		expect(readResult).toContain("fn80");
+		expect(readResult).not.toContain("return 399;");
+
+		// the continuation request carried the full text as an ephemeral tail, never in history
+		expect(text(s.wires[1]!.messages.at(-1))).toContain("narrow_working_slice");
+		expect(text(s.wires[1]!.messages.at(-1))).toContain("return 399;");
+
+		// recall returns exactly the requested range from the store
+		const recalled = text(results[1]?.model?.[0]);
+		expect(recalled).toContain("lines 81–82");
+		expect(recalled).toContain("fn80");
+		expect(recalled).not.toContain("fn160");
+
+		expect(s.narrow.inspect(root.id).ledger.filesRead.map((r) => r.path)).toContain("src/big.ts");
+		await harness.close(ctx);
+		s.narrow.close();
+	});
+});

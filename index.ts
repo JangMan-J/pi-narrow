@@ -1,0 +1,526 @@
+/**
+ * pi-narrow: a zero-delay sliding window for stock pi.
+ *
+ * `/narrow on` wraps the active physical model in the virtual model narrow/active. From then on:
+ *  - big tool outputs are spilled to SQLite before they enter history (short mechanical preview + ref:<hash>),
+ *  - un-edited read text rides one or two turns on ModelRoute.ephemeralTail, never in history,
+ *  - at the soft ceiling a background helper (default meta/muse-ember-1.0) digests the aged PROSE only,
+ *  - the next turn boundary swaps in [mechanical ledger + prose digest (+ recent tail)] as a compaction entry,
+ *    so pi's blocking compaction never fires. A zero-LLM fallback swap covers bursts past the hard ceiling.
+ *
+ * All knobs live in ~/.pi/agent/narrow.json and /narrow.
+ */
+import { readFileSync } from "node:fs";
+import type { Api, Model } from "@earendil-works/pi-ai";
+import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
+import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import { estimateTokens } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import {
+	blockText,
+	buildProseTranscript,
+	chooseKeepFrom,
+	closeDealer,
+	createEmptyLedger,
+	defaultArtifactsDbPath,
+	defaultConfigPath,
+	defaultModelsStorePath,
+	EphemeralSliceStage,
+	effectiveWindowBounds,
+	estimateTextTokens,
+	fallbackProse,
+	formatBytes,
+	formatTokens,
+	loadConfig,
+	type MechanicalLedger,
+	NarrowArtifactStore,
+	type NarrowConfig,
+	parseTokenCount,
+	projectSwapTokens,
+	type RawTurn,
+	recordToolResult,
+	renderBatonSummary,
+	resolveBatonModel,
+	runBatonSynthesis,
+	saveConfig,
+	selectCut,
+	swapErrorPct,
+	type SwapProbe,
+	spillToolOutput,
+} from "./src/engine/index.ts";
+
+const VIRTUAL_PROVIDER = "narrow";
+const VIRTUAL_ID = "active";
+const VIRTUAL_API = "pi-virtual";
+const LEDGER_ENTRY = "pi-narrow.ledger";
+
+interface StagedBaton {
+	firstKeptId: string | null;
+	proseDigest: string;
+	keptTokens: number;
+	tokensAtPrep: number;
+	helper: string;
+	/** Last turn the digest covers; later turns must survive a clean-baton swap. */
+	preparedThroughId?: string;
+}
+
+function entryToTurn(entry: SessionEntry): RawTurn | undefined {
+	if (entry.type !== "message") return undefined;
+	const m = entry.message as unknown as { role: string; content?: unknown };
+	if (m.role === "user") {
+		const text = blockText(m.content);
+		return { id: entry.id, role: "user", text, estimatedTokens: estimateTextTokens(text), safeCutPoint: true };
+	}
+	if (m.role === "assistant") {
+		const blocks = Array.isArray(m.content) ? (m.content as Array<Record<string, unknown>>) : [];
+		const text = blockText(blocks);
+		const calls = blocks
+			.filter((b) => b.type === "toolCall")
+			.map((b) => {
+				const args = (b.arguments ?? {}) as Record<string, unknown>;
+				const label = typeof args.path === "string" ? args.path : undefined;
+				return { name: String(b.name), ...(label ? { label } : {}) };
+			});
+		const extra = blocks.filter((b) => b.type === "toolCall" || b.type === "thinking").reduce((n, b) => n + JSON.stringify(b).length, 0);
+		return {
+			id: entry.id,
+			role: "assistant",
+			text,
+			toolCalls: calls,
+			estimatedTokens: estimateTextTokens(text) + Math.ceil(extra / 4),
+			safeCutPoint: false,
+		};
+	}
+	if (m.role === "toolResult") {
+		const text = blockText(m.content);
+		return { id: entry.id, role: "toolResult", text: "", estimatedTokens: estimateTextTokens(text), safeCutPoint: false };
+	}
+	return { id: entry.id, role: "other", text: "", estimatedTokens: 0, safeCutPoint: false };
+}
+
+function storedCaps(target: { provider: string; id: string } | undefined) {
+	if (!target) return undefined;
+	try {
+		const store = JSON.parse(readFileSync(defaultModelsStorePath(), "utf8")) as Record<string, { models?: Array<Record<string, any>> }>;
+		return store[target.provider]?.models?.find((m) => m.id === target.id);
+	} catch {
+		return undefined;
+	}
+}
+
+export default function piNarrow(pi: ExtensionAPI) {
+	const configPath = defaultConfigPath();
+	let config: NarrowConfig = loadConfig(configPath);
+	let ledger: MechanicalLedger = createEmptyLedger();
+	const stage = new EphemeralSliceStage({ maxTotalBytes: config.maxStageBytes, ttlTurns: config.sliceTtlTurns });
+	let store: NarrowArtifactStore | undefined;
+	let staged: StagedBaton | undefined;
+	let job: { abort: AbortController; startedAtTokens: number } | undefined;
+	let lastBatonNote = "idle";
+	let swapProbe: SwapProbe | undefined;
+	let registeredFingerprint: string | undefined;
+
+	const openStore = () => (store ??= new NarrowArtifactStore(defaultArtifactsDbPath()));
+	const isNarrowSelected = (ctx: ExtensionContext) => ctx.model?.provider === VIRTUAL_PROVIDER && ctx.model.id === VIRTUAL_ID;
+
+	const resolveTarget = (ctx: ExtensionContext): Model<Api> | undefined => {
+		const t = config.lastTarget;
+		return t ? (ctx.modelRegistry.find(t.provider, t.id) as Model<Api> | undefined) : undefined;
+	};
+
+	// ── virtual model registration ───────────────────────────────────────────
+	const register = (target: Model<Api> | undefined, cached?: Record<string, any>) => {
+		const levels = target ? getSupportedThinkingLevels(target) : (["off"] as const);
+		const contextWindow = target?.contextWindow ?? cached?.contextWindow ?? 0;
+		const maxTokens = target?.maxTokens ?? cached?.maxTokens ?? 0;
+		const input = target?.input ?? cached?.input ?? ["text", "image"];
+		const fp = JSON.stringify([config.lastTarget, levels, contextWindow, maxTokens, input]);
+		if (fp === registeredFingerprint) return;
+		registeredFingerprint = fp;
+		pi.registerVirtualModel({
+			provider: VIRTUAL_PROVIDER,
+			id: VIRTUAL_ID,
+			name: config.lastTarget ? `Narrow • ${config.lastTarget.id}` : "Narrow (active)",
+			thinkingLevels: [...levels],
+			contextWindow,
+			maxTokens,
+			input,
+			route(req, ctx) {
+				const physical = resolveTarget(ctx);
+				if (!physical) throw new Error("pi-narrow: no target model. Select a model, then run /narrow on.");
+				const withTail = req.purpose === "prompt" || req.purpose === "continuation" || req.purpose === "retry" || req.purpose === "subagent";
+				const tail = withTail && config.stageReadSlices ? stage.render() : undefined;
+				return {
+					model: physical,
+					thinkingLevel: req.thinkingLevel,
+					...(tail ? { ephemeralTail: tail } : {}),
+				};
+			},
+		});
+	};
+
+	if (config.lastTarget) register(undefined, storedCaps(config.lastTarget));
+
+	// ── persistence ──────────────────────────────────────────────────────────
+	const persistLedger = () => pi.appendEntry(LEDGER_ENTRY, ledger);
+	const restoreLedger = (ctx: ExtensionContext) => {
+		ledger = createEmptyLedger();
+		for (const e of ctx.sessionManager.getBranch()) {
+			if (e.type === "custom" && e.customType === LEDGER_ENTRY && e.data) ledger = e.data as MechanicalLedger;
+		}
+	};
+
+	const abortJob = () => {
+		job?.abort.abort();
+		job = undefined;
+	};
+
+	pi.on("session_start", async (_e, ctx) => {
+		config = loadConfig(configPath);
+		stage.configure({ maxTotalBytes: config.maxStageBytes, ttlTurns: config.sliceTtlTurns });
+		stage.clear();
+		staged = undefined;
+		abortJob();
+		restoreLedger(ctx);
+		const target = resolveTarget(ctx);
+		if (target) register(target);
+	});
+	pi.on("session_shutdown", async () => {
+		abortJob();
+		persistLedger();
+		store?.close();
+		store = undefined;
+	});
+	pi.on("session_tree", async () => {
+		abortJob();
+		staged = undefined;
+		stage.clear();
+	});
+
+	// ── spill + stage + ledger (tool_result runs before the result enters history) ──
+	pi.on("tool_result", async (event, ctx) => {
+		const name = event.toolName;
+		const raw = blockText(event.content);
+		const input = event.input as Record<string, unknown>;
+		const path = typeof input.path === "string" ? input.path : undefined;
+
+		if ((name === "edit" || name === "write") && !event.isError && path) stage.evict(path, ctx.cwd);
+
+		if (!isNarrowSelected(ctx) || !config.enabled) return undefined;
+
+		const spill = spillToolOutput({
+			toolName: name,
+			input,
+			rawText: raw,
+			isError: event.isError,
+			cwd: ctx.cwd,
+			config,
+			store: openStore,
+			stage,
+		});
+		const spilled = spill?.meta;
+		let result: { content: Array<{ type: "text"; text: string }>; details: unknown } | undefined;
+		if (spill) {
+			const prior = event.details && typeof event.details === "object" ? (event.details as Record<string, unknown>) : {};
+			result = {
+				content: [{ type: "text", text: spill.previewText }],
+				details: { ...prior, narrow: { ref: spill.meta.ref, bytes: spill.meta.byteLen, lines: spill.meta.lineCount } },
+			};
+		}
+
+		ledger = recordToolResult(ledger, name, input, {
+			isError: event.isError,
+			...(spilled ? { spilled } : {}),
+			...(event.isError ? { errorText: raw } : {}),
+		});
+		return result;
+	});
+
+	pi.registerTool({
+		name: "recall",
+		label: "Recall",
+		description:
+			"Read lines or search inside a spilled tool output by its ref (shown as ref:<hash>). Use startLine/endLine for a range or query for matching lines with context.",
+		promptSnippet: "recall(ref, startLine?, endLine?, query?) - read part of a spilled tool output",
+		parameters: Type.Object({
+			ref: Type.String({ description: "Artifact ref, with or without the ref: prefix" }),
+			startLine: Type.Optional(Type.Integer({ minimum: 1 })),
+			endLine: Type.Optional(Type.Integer({ minimum: 1 })),
+			query: Type.Optional(Type.String({ description: "Return lines matching this text, with context" })),
+			contextLines: Type.Optional(Type.Integer({ minimum: 0, maximum: 30 })),
+		}),
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			const r = openStore().recall({ ...params, cwd: ctx.cwd });
+			return { content: [{ type: "text", text: r.text }], details: { ref: params.ref, found: r.found, stale: r.staleSource !== undefined } };
+		},
+	});
+
+	// ── sliding window ───────────────────────────────────────────────────────
+	const bounds = (ctx: ExtensionContext) => effectiveWindowBounds(config, resolveTarget(ctx)?.contextWindow);
+
+	const startBaton = (ctx: ExtensionContext, turns: RawTurn[], tokens: number) => {
+		if (job || staged) return;
+		const { softCeilingTokens, keepRecentTokens } = bounds(ctx);
+		void softCeilingTokens;
+		const cut = selectCut(turns, config.keepTail, keepRecentTokens);
+		if (cut.aged.length === 0) return;
+		const resolution = resolveBatonModel(config.batonModel, config.batonThinkingLevel, resolveTarget(ctx), {
+			find: (p, id) => ctx.modelRegistry.find(p, id) as Model<Api> | undefined,
+			getAvailable: () => ctx.modelRegistry.getAvailable() as Model<Api>[],
+		});
+		if (!resolution) {
+			lastBatonNote = "no helper model available";
+			return;
+		}
+		const abort = new AbortController();
+		job = { abort, startedAtTokens: tokens };
+		lastBatonNote = `preparing via ${resolution.model.id}`;
+		const preparedThroughId = turns.at(-1)?.id;
+		const prose = buildProseTranscript(cut.aged);
+		runBatonSynthesis({
+			model: resolution.model,
+			thinkingLevel: resolution.thinkingLevel,
+			maxTokens: config.batonMaxTokens,
+			previousDigest: ledger.lastProseDigest,
+			prose,
+			signal: abort.signal,
+			complete: (model, context, options) => ctx.modelRegistry.completeSimple(model, context as never, options as never),
+		})
+			.then((res) => {
+				if (abort.signal.aborted) return;
+				pi.appendUsage("baton", res.model.provider, res.model.id, res.usage, `prose digest ${res.durationMs}ms`);
+				staged = {
+					firstKeptId: cut.firstKeptId,
+					proseDigest: res.proseDigest,
+					keptTokens: cut.keptTokens,
+					tokensAtPrep: tokens,
+					helper: `${res.model.provider}/${res.model.id}`,
+					...(preparedThroughId ? { preparedThroughId } : {}),
+				};
+				lastBatonNote = `ready (${res.durationMs}ms, ${res.model.id})`;
+			})
+			.catch((err) => {
+				if (!abort.signal.aborted) lastBatonNote = `helper failed: ${err instanceof Error ? err.message : String(err)}`;
+			})
+			.finally(() => {
+				if (job?.abort === abort) job = undefined;
+			});
+	};
+
+	pi.on("turn_end", async (event, ctx) => {
+		stage.advanceTurn();
+		ledger = { ...ledger, turnCount: ledger.turnCount + 1 };
+		if (!isNarrowSelected(ctx) || !config.enabled) return undefined;
+
+		const msg = event.message as unknown as {
+			role: string;
+			stopReason?: string;
+			usage?: { input: number; cacheRead: number; cacheWrite: number };
+		};
+		const tokens = msg.role === "assistant" && msg.usage ? msg.usage.input + msg.usage.cacheRead + msg.usage.cacheWrite : 0;
+		if (tokens <= 0) return undefined;
+
+		// First response after a swap: its reported prompt size is the real post-swap context use.
+		if (swapProbe && swapProbe.actual === undefined && swapProbe.epoch === ledger.epoch) {
+			swapProbe = { ...swapProbe, actual: tokens };
+		}
+
+		const { softCeilingTokens, hardCeilingTokens, keepRecentTokens } = bounds(ctx);
+		const pes = event.context.contextEntries;
+		const entries = pes.map((e) => e.sourceEntry).filter((e) => e.type !== "compaction");
+		const turns = entries.map(entryToTurn).filter((t): t is RawTurn => t !== undefined);
+		const midRun = msg.stopReason === "toolUse";
+
+		/** Predicted prompt size of the first request after keeping from `keepFrom`, same model, one tokenizer. */
+		const projectPostSwap = (keepFrom: string | null, summary: string): number => {
+			const keptAt = keepFrom === null ? pes.length : pes.findIndex((pe) => pe.sourceEntry.id === keepFrom);
+			const boundary = keptAt < 0 ? pes.length : keptAt;
+			const trailingFrom = pes.findIndex((pe) => pe.sourceEntry.id === event.messageEntryId);
+			const split = trailingFrom < 0 ? pes.length : trailingFrom;
+			let estimatedPrompt = 0;
+			let estimatedDropped = 0;
+			let estimatedTrailing = 0;
+			pes.forEach((pe, i) => {
+				for (const m of pe.messages) {
+					const t = estimateTokens(m);
+					const dropped = i < boundary && m.role !== "system";
+					if (i < split) {
+						estimatedPrompt += t;
+						if (dropped) estimatedDropped += t;
+					} else if (!dropped) {
+						estimatedTrailing += t;
+					}
+				}
+			});
+			return projectSwapTokens({
+				reportedTokens: tokens,
+				estimatedPrompt,
+				estimatedDropped,
+				estimatedTrailing,
+				summaryTokens: estimateTextTokens(summary),
+			});
+		};
+
+		const keptTokensFrom = (keepFrom: string | null): number => {
+			if (keepFrom === null) return 0;
+			const at = turns.findIndex((t) => t.id === keepFrom);
+			return at < 0 ? 0 : turns.slice(at).reduce((n, t) => n + t.estimatedTokens, 0);
+		};
+
+		const swap = (summary: string, keepFrom: string | null, epoch: number) => {
+			abortJob();
+			staged = undefined;
+			ledger = { ...ledger, epoch };
+			swapProbe = { epoch, estimated: projectPostSwap(keepFrom, summary) };
+			persistLedger();
+			return { entries: [{ type: "compaction" as const, summary, firstKeptEntryId: keepFrom, details: { narrow: true, epoch } }] };
+		};
+
+		if (staged && tokens >= softCeilingTokens && (staged.firstKeptId === null || turns.some((t) => t.id === staged!.firstKeptId))) {
+			const epoch = ledger.epoch + 1;
+			const keepFrom = chooseKeepFrom({
+				stagedFirstKeptId: staged.firstKeptId,
+				...(staged.preparedThroughId ? { preparedThroughId: staged.preparedThroughId } : {}),
+				turns,
+				midRun,
+			});
+			const summary = renderBatonSummary({
+				ledger,
+				proseDigest: staged.proseDigest,
+				epoch,
+				tokensBefore: tokens,
+				keptTokens: keptTokensFrom(keepFrom),
+			});
+			ledger = { ...ledger, lastProseDigest: staged.proseDigest };
+			lastBatonNote = `swapped epoch ${epoch}`;
+			return swap(summary, keepFrom, epoch);
+		}
+
+		if (tokens >= hardCeilingTokens) {
+			const cut = selectCut(turns, config.keepTail, keepRecentTokens);
+			const keepFrom = chooseKeepFrom({ stagedFirstKeptId: cut.firstKeptId, turns, midRun });
+			const users = turns.filter((t) => t.role === "user").map((t) => t.text);
+			const epoch = ledger.epoch + 1;
+			const summary = renderBatonSummary({
+				ledger,
+				proseDigest: fallbackProse(ledger, users),
+				epoch,
+				tokensBefore: tokens,
+				keptTokens: keptTokensFrom(keepFrom),
+				fallback: true,
+			});
+			lastBatonNote = `burst fallback epoch ${epoch}`;
+			return swap(summary, keepFrom, epoch);
+		}
+
+		if (tokens >= softCeilingTokens) startBaton(ctx, turns, tokens);
+		return undefined;
+	});
+
+	// ── /narrow ──────────────────────────────────────────────────────────────
+	const statusText = (ctx: ExtensionContext): string => {
+		const b = bounds(ctx);
+		const usage = ctx.getContextUsage();
+		const target = config.lastTarget ? `${config.lastTarget.provider}/${config.lastTarget.id}` : "(none)";
+		// pi reports unknown usage until the first response after a compaction; show our projection meanwhile.
+		const nowText =
+			usage?.tokens != null
+				? formatTokens(usage.tokens)
+				: swapProbe && swapProbe.actual === undefined
+					? `~${formatTokens(swapProbe.estimated)} (projected)`
+					: "?";
+		return [
+			`narrow ${isNarrowSelected(ctx) && config.enabled ? "ON" : "off"} • target ${target}`,
+			`window  soft ${formatTokens(b.softCeilingTokens)} • hard ${formatTokens(b.hardCeilingTokens)} • tail ${config.keepTail ? formatTokens(b.keepRecentTokens) : "off (clean baton)"} • now ${nowText}`,
+			...(swapProbe ? [`swap    epoch ${swapProbe.epoch}: predicted ${formatTokens(swapProbe.estimated)} → ${swapProbe.actual !== undefined ? `actual ${formatTokens(swapProbe.actual)} (${swapErrorPct(swapProbe)! >= 0 ? "+" : ""}${swapErrorPct(swapProbe)}% error)` : "awaiting first response"}`] : []),
+			`baton   ${config.batonModel} (${config.batonThinkingLevel}) • ${lastBatonNote} • epoch ${ledger.epoch}`,
+			`spill   ${config.spillEnabled ? "on" : "off"} • default ${formatBytes(config.spillThresholdBytes)} • read ${formatBytes(config.readSpillThresholdBytes)} • search ${formatBytes(config.searchSpillThresholdBytes)}`,
+			`stage   ${config.stageReadSlices ? "on" : "off"} • ${stage.list().length} slice(s) ${formatBytes(stage.totalBytes())}`,
+		].join("\n");
+	};
+
+	const update = (patch: Partial<NarrowConfig>) => {
+		config = { ...config, ...patch };
+		saveConfig(configPath, config);
+		config = loadConfig(configPath);
+		stage.configure({ maxTotalBytes: config.maxStageBytes, ttlTurns: config.sliceTtlTurns });
+	};
+
+	const bool = (v: string | undefined) => v === "on" || v === "true" || v === "1";
+
+	pi.registerCommand("narrow", {
+		description: "Narrow window: on | off | status | soft 136k | hard 180k | tail 30k|off | baton <provider/id|same|auto> | spill on|off | stage on|off | swap",
+		getArgumentCompletions: (prefix) =>
+			["on", "off", "status", "soft ", "hard ", "tail ", "baton ", "baton-thinking ", "spill ", "stage ", "swap"]
+				.filter((v) => v.startsWith(prefix.trim()))
+				.map((v) => ({ value: v, label: v })),
+		handler: async (args, ctx) => {
+			config = loadConfig(configPath);
+			const [verb = "status", ...rest] = args.trim().split(/\s+/);
+			const arg = rest.join(" ");
+			const say = (m: string, level: "info" | "warning" | "error" = "info") => ctx.ui.notify(m, level);
+
+			switch (verb) {
+				case "on": {
+					const current = ctx.model && ctx.model.api !== VIRTUAL_API ? ctx.model : undefined;
+					const target = current ?? resolveTarget(ctx);
+					if (!target) return say("Select a physical model first, then /narrow on.", "warning");
+					update({ enabled: true, lastTarget: { provider: target.provider, id: target.id } });
+					registeredFingerprint = undefined;
+					register(target as Model<Api>);
+					const vm = ctx.modelRegistry.find(VIRTUAL_PROVIDER, VIRTUAL_ID);
+					if (!vm || !(await pi.setModel(vm))) return say("Could not select narrow/active.", "error");
+					return say(`narrow on → ${target.provider}/${target.id}`);
+				}
+				case "off": {
+					update({ enabled: false });
+					abortJob();
+					staged = undefined;
+					const target = resolveTarget(ctx);
+					if (target && isNarrowSelected(ctx)) await pi.setModel(target);
+					return say("narrow off");
+				}
+				case "soft":
+				case "hard":
+				case "tail": {
+					if (verb === "tail" && (arg === "off" || arg === "none")) {
+						update({ keepTail: false });
+						return say("tail off: swaps drop to a clean baton");
+					}
+					const n = parseTokenCount(arg);
+					if (!n) return say(`Usage: /narrow ${verb} 136k`, "warning");
+					update(verb === "soft" ? { softCeilingTokens: n } : verb === "hard" ? { hardCeilingTokens: n } : { keepRecentTokens: n, keepTail: true });
+					return say(statusText(ctx));
+				}
+				case "baton":
+					if (!arg) return say(`baton model: ${config.batonModel}`);
+					update({ batonModel: arg });
+					return say(`baton model → ${config.batonModel}`);
+				case "baton-thinking":
+					update({ batonThinkingLevel: arg === "low" || arg === "minimal" ? arg : "off" });
+					return say(`baton thinking → ${config.batonThinkingLevel}`);
+				case "spill":
+					update({ spillEnabled: bool(arg) });
+					return say(`spill ${config.spillEnabled ? "on" : "off"}`);
+				case "stage":
+					update({ stageReadSlices: bool(arg) });
+					return say(`stage ${config.stageReadSlices ? "on" : "off"}`);
+				case "swap": {
+					// Force a baton at the next turn boundary regardless of ceiling.
+					const entries = ctx.sessionManager.getBranch().filter((e) => e.type !== "compaction");
+					const turns = entries.map(entryToTurn).filter((t): t is RawTurn => t !== undefined);
+					startBaton(ctx, turns, ctx.getContextUsage()?.tokens ?? 0);
+					return say(`baton: ${lastBatonNote}. It swaps at the next turn boundary once above the soft ceiling.`);
+				}
+				case "dealer-sealed":
+					if (arg) {
+						ledger = closeDealer(ledger, arg);
+						return say(`closed dealer ${arg}`);
+					}
+					return undefined;
+				default:
+					return say(statusText(ctx));
+			}
+		},
+	});
+}

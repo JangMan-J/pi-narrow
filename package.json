@@ -1,0 +1,77 @@
+{
+  "name": "@jangmanj/pi-narrow",
+  "version": "0.1.0",
+  "description": "Virtualize any selected Pi model with a zero-delay <256k sliding window, Muse Ember prose baton, and SQLite-spilled tool artifacts",
+  "license": "MIT",
+  "author": "JangMan-J",
+  "type": "module",
+  "files": [
+    "index.ts",
+    "durable.ts",
+    "src",
+    "README.md"
+  ],
+  "exports": {
+    ".": "./index.ts",
+    "./durable": "./durable.ts",
+    "./engine": "./src/engine/index.ts"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "scripts": {
+    "test": "vitest run && vitest run -c vitest.durable.config.ts",
+    "typecheck": "tsc --noEmit",
+    "check": "npm run typecheck && npm test"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-durable": "*",
+    "@earendil-works/pi-schema": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*",
+    "@earendil-works/chord": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    },
+    "@earendil-works/pi-durable": {
+      "optional": true
+    },
+    "@earendil-works/pi-schema": {
+      "optional": true
+    },
+    "@earendil-works/pi-tui": {
+      "optional": true
+    },
+    "typebox": {
+      "optional": true
+    },
+    "@earendil-works/chord": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@earendil-works/chord": "file:../pi/packages/chord",
+    "@earendil-works/pi-agent-core": "file:../pi/packages/agent",
+    "@earendil-works/pi-ai": "file:../pi/packages/ai",
+    "@earendil-works/pi-codemode": "file:../pi/packages/codemode",
+    "@earendil-works/pi-coding-agent": "file:../pi/packages/coding-agent",
+    "@earendil-works/pi-durable": "file:../pi/packages/durable",
+    "@earendil-works/pi-schema": "file:../pi/packages/schema",
+    "@earendil-works/pi-telemetry": "file:../pi/packages/telemetry",
+    "@earendil-works/pi-tui": "file:../pi/packages/tui",
+    "@types/node": "~22.19.0",
+    "typebox": "^1.0.0",
+    "typescript": "^6.0.2",
+    "vitest": "^4.1.4"
+  },
+  "private": true
+}
