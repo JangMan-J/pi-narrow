@@ -78,9 +78,10 @@ Ceilings are clamped to the physical model's window (soft at most 70%, hard at m
 ## Develop
 
 Needs the fork checked out next to this repo as `../pi` and set up with `.fork/install-tests.sh` (node_modules + build).
-`node_modules` here is symlinks into it.
+`scripts/link-fork.sh` points `node_modules` at the fork's (`PI_FORK_DIR` overrides `../pi`).
 
 ```
+./scripts/link-fork.sh
 npm run check     # tsc --noEmit, then both suites
 npm test          # engine + stock handler tests, then the pi-durable end-to-end suite (vitest.durable.config.ts)
 ```
