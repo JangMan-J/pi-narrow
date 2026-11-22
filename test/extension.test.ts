@@ -115,18 +115,27 @@ function setup(config: Record<string, unknown>) {
 		registerVirtualModel: () => {},
 		appendEntry: () => {},
 		appendUsage: (...a: unknown[]) => usage.push(a),
-		setModel: async () => true,
+		setModel: async (m: unknown) => {
+			ctx.model = m;
+			return true;
+		},
+		getActiveTools: () => activeTools,
+		setActiveTools: (names: string[]) => {
+			activeTools = names;
+		},
 	};
+	let activeTools: string[] = ["read", "bash"];
 	piNarrow(pi);
 
 	const physical = { provider: "p", id: "m", api: "x", contextWindow: 1_000_000, maxTokens: 8_000, reasoning: false };
+	const narrowVm = { provider: "narrow", id: "active", api: "pi-virtual" };
 	const notes: string[] = [];
 	let usageTokens: number | null = null;
 	const ctx: any = {
 		cwd: "/tmp",
 		model: { provider: "narrow", id: "active", api: "pi-virtual" },
 		modelRegistry: {
-			find: (p: string, id: string) => (p === "p" && id === "m" ? physical : undefined),
+			find: (p: string, id: string) => (p === "p" && id === "m" ? physical : p === "narrow" && id === "active" ? narrowVm : undefined),
 			getAvailable: () => [physical],
 			completeSimple: async () => ({
 				stopReason: "stop",
@@ -164,10 +173,39 @@ function setup(config: Record<string, unknown>) {
 		await command!("status", ctx);
 		return notes.join("\n");
 	};
-	return { user, assistant, turnEnd, status, usage, setUsage: (n: number | null) => (usageTokens = n) };
+	const run = async (args: string) => {
+		notes.length = 0;
+		await command!(args, ctx);
+		return notes.join("\n");
+	};
+	return {
+		user,
+		assistant,
+		turnEnd,
+		status,
+		run,
+		ctx,
+		activeTools: () => activeTools,
+		usage,
+		setUsage: (n: number | null) => (usageTokens = n),
+	};
 }
 
 const settle = () => new Promise((r) => setTimeout(r, 25));
+
+describe("extension on/off", () => {
+	it("declares recall only while narrow is on", async () => {
+		const h = setup({ lastTarget: undefined });
+		h.ctx.model = { provider: "p", id: "m", api: "x", contextWindow: 1_000_000, maxTokens: 8_000, reasoning: false };
+		expect(h.activeTools()).toEqual(["read", "bash"]); // installed but idle: no recall in the declared tools
+
+		expect(await h.run("on")).toContain("narrow on → p/m");
+		expect(h.activeTools()).toEqual(["read", "bash", "recall"]);
+
+		await h.run("off");
+		expect(h.activeTools()).toEqual(["read", "bash"]);
+	});
+});
 
 describe("extension turn_end swap", () => {
 	it("prepares a baton at the soft ceiling, swaps at the next boundary, then measures the real result", async () => {
