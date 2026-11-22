@@ -37,7 +37,7 @@ Load it with `-e ~/pi-narrow/index.ts` or list it under `extensions` in `setting
 
 ```
 /narrow on                 wrap the current model as narrow/active
-/narrow off                back to the physical model
+/narrow off                back to the physical model; the extension goes inert (no virtual model, no recall tool, no writes)
 /narrow status             window, helper, last swap predicted -> actual, spill, stage
 /narrow soft 136k | hard 180k | tail 30k | tail off
 /narrow baton meta/muse-ember-1.0 | same | auto      /narrow baton-thinking off|minimal|low

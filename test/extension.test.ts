@@ -108,12 +108,14 @@ function setup(config: Record<string, unknown>) {
 	const handlers = new Map<string, (e: any, c: any) => any>();
 	let command: ((args: string, c: any) => Promise<void>) | undefined;
 	const usage: unknown[] = [];
+	const calls: string[] = [];
 	const pi: any = {
 		on: (name: string, fn: any) => handlers.set(name, fn),
 		registerTool: () => {},
 		registerCommand: (_n: string, o: any) => (command = o.handler),
-		registerVirtualModel: () => {},
-		appendEntry: () => {},
+		registerVirtualModel: () => calls.push("register"),
+		unregisterVirtualModel: () => calls.push("unregister"),
+		appendEntry: () => calls.push("appendEntry"),
 		appendUsage: (...a: unknown[]) => usage.push(a),
 		setModel: async (m: unknown) => {
 			ctx.model = m;
@@ -186,6 +188,8 @@ function setup(config: Record<string, unknown>) {
 		run,
 		ctx,
 		activeTools: () => activeTools,
+		calls,
+		fire: (name: string) => handlers.get(name)!({}, ctx),
 		usage,
 		setUsage: (n: number | null) => (usageTokens = n),
 	};
@@ -204,6 +208,29 @@ describe("extension on/off", () => {
 
 		await h.run("off");
 		expect(h.activeTools()).toEqual(["read", "bash"]);
+	});
+});
+
+describe("narrow off is no extension", () => {
+	it("registers no virtual model and writes nothing when disabled", async () => {
+		const h = setup({ enabled: false });
+		await h.fire("session_start");
+		await h.fire("session_shutdown");
+		expect(h.calls).not.toContain("register");
+		expect(h.calls).not.toContain("appendEntry");
+		expect(h.activeTools()).toEqual(["read", "bash"]);
+	});
+
+	it("/narrow off removes the virtual model and the recall tool", async () => {
+		const h = setup({});
+		await h.fire("session_start");
+		expect(h.calls).toContain("register");
+		await h.run("off");
+		expect(h.calls).toContain("unregister");
+		expect(h.activeTools()).not.toContain("recall");
+		// off then shutdown: a session that never accumulated ledger state writes no entry
+		await h.fire("session_shutdown");
+		expect(h.calls).not.toContain("appendEntry");
 	});
 });
 

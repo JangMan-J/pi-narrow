@@ -163,15 +163,29 @@ export default function piNarrow(pi: ExtensionAPI) {
 		});
 	};
 
-	if (config.lastTarget) register(undefined, storedCaps(config.lastTarget));
+	// Off means no extension: the virtual model is only registered while enabled.
+	if (config.enabled && config.lastTarget) register(undefined, storedCaps(config.lastTarget));
+
+	const unregister = () => {
+		if (registeredFingerprint === undefined) return;
+		registeredFingerprint = undefined;
+		pi.unregisterVirtualModel(VIRTUAL_PROVIDER, VIRTUAL_ID);
+	};
 
 	// ── persistence ──────────────────────────────────────────────────────────
-	const persistLedger = () => pi.appendEntry(LEDGER_ENTRY, ledger);
+	let restoredLedgerJson = JSON.stringify(createEmptyLedger());
+	const persistLedger = () => {
+		const json = JSON.stringify(ledger);
+		if (json === restoredLedgerJson) return; // never on in this session: write nothing
+		restoredLedgerJson = json;
+		pi.appendEntry(LEDGER_ENTRY, ledger);
+	};
 	const restoreLedger = (ctx: ExtensionContext) => {
 		ledger = createEmptyLedger();
 		for (const e of ctx.sessionManager.getBranch()) {
 			if (e.type === "custom" && e.customType === LEDGER_ENTRY && e.data) ledger = e.data as MechanicalLedger;
 		}
+		restoredLedgerJson = JSON.stringify(ledger);
 	};
 
 	const abortJob = () => {
@@ -187,8 +201,12 @@ export default function piNarrow(pi: ExtensionAPI) {
 		abortJob();
 		restoreLedger(ctx);
 		const target = resolveTarget(ctx);
-		if (target) register(target);
-		if (config.enabled && isNarrowSelected(ctx)) setRecallActive(true);
+		if (config.enabled) {
+			if (target) register(target);
+			if (isNarrowSelected(ctx)) setRecallActive(true);
+		} else {
+			unregister();
+		}
 	});
 	pi.on("session_shutdown", async () => {
 		abortJob();
@@ -484,9 +502,11 @@ export default function piNarrow(pi: ExtensionAPI) {
 					update({ enabled: false });
 					abortJob();
 					staged = undefined;
+					stage.clear();
 					const target = resolveTarget(ctx);
 					if (target && isNarrowSelected(ctx)) await pi.setModel(target);
 					setRecallActive(false);
+					unregister();
 					return say("narrow off");
 				}
 				case "soft":
