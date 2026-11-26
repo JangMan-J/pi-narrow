@@ -106,13 +106,17 @@ function setup(config: Record<string, unknown>) {
 	);
 
 	const handlers = new Map<string, (e: any, c: any) => any>();
+	const commands = new Map<string, (args: string, c: any) => Promise<void>>();
 	let command: ((args: string, c: any) => Promise<void>) | undefined;
 	const usage: unknown[] = [];
 	const calls: string[] = [];
 	const pi: any = {
 		on: (name: string, fn: any) => handlers.set(name, fn),
 		registerTool: () => {},
-		registerCommand: (_n: string, o: any) => (command = o.handler),
+		registerCommand: (n: string, o: any) => {
+			commands.set(n, o.handler);
+			command = o.handler;
+		},
 		registerVirtualModel: () => calls.push("register"),
 		unregisterVirtualModel: () => calls.push("unregister"),
 		appendEntry: () => calls.push("appendEntry"),
@@ -187,6 +191,12 @@ function setup(config: Record<string, unknown>) {
 		turnEnd,
 		status,
 		run,
+		runWindow: async (args: string) => {
+			notes.length = 0;
+			await commands.get("window")!(args, ctx);
+			return notes.join("\n");
+		},
+		hasCommand: (name: string) => commands.has(name),
 		ctx,
 		activeTools: () => activeTools,
 		calls,
@@ -197,6 +207,28 @@ function setup(config: Record<string, unknown>) {
 }
 
 const settle = () => new Promise((r) => setTimeout(r, 25));
+
+describe("/window command", () => {
+	it("registers /window alongside /narrow and opens the inspector when UI is available", async () => {
+		const h = setup({});
+		expect(h.hasCommand("window")).toBe(true);
+		expect(h.hasCommand("narrow")).toBe(true);
+		await h.fire("session_start");
+
+		// Headless fallback notifies status text
+		expect(await h.runWindow("")).toContain("narrow ON");
+
+		// TUI path mounts WindowInspectorOverlay via ctx.ui.custom
+		let mountedTab: string | undefined;
+		h.ctx.hasUI = true;
+		h.ctx.ui.custom = async (factory: any) => {
+			const comp = factory({ requestRender: () => {} }, { fg: (_c: string, t: string) => t, bold: (t: string) => t, inverse: (t: string) => t }, {}, () => {});
+			mountedTab = comp.getActiveTab();
+		};
+		await h.runWindow("refs");
+		expect(mountedTab).toBe("refs");
+	});
+});
 
 describe("extension on/off", () => {
 	it("never changes the tool set, so the prompt cache survives on/off", async () => {

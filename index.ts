@@ -17,6 +17,12 @@ import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-wor
 import { estimateTokens } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
+	openWindowInspector,
+	type WindowConfigPatch,
+	type WindowInspectorData,
+	type WindowTab,
+} from "./src/tui/window-inspector.ts";
+import {
 	blockText,
 	buildProseTranscript,
 	chooseKeepFrom,
@@ -466,42 +472,118 @@ export default function piNarrow(pi: ExtensionAPI) {
 		stage.configure({ maxTotalBytes: config.maxStageBytes, ttlTurns: config.sliceTtlTurns });
 	};
 
+	const enableNarrow = async (ctx: ExtensionContext): Promise<string> => {
+		const current = ctx.model && ctx.model.api !== VIRTUAL_API ? ctx.model : undefined;
+		const target = current ?? resolveTarget(ctx);
+		if (!target) return "Select a physical model first, then /window on.";
+		update({ enabled: true, lastTarget: { provider: target.provider, id: target.id } });
+		registeredFingerprint = undefined;
+		register(target as Model<Api>);
+		const vm = ctx.modelRegistry.find(VIRTUAL_PROVIDER, VIRTUAL_ID);
+		if (!vm || !(await pi.setModel(vm))) throw new Error("Could not select narrow/active.");
+		return `sliding window on → ${target.provider}/${target.id}`;
+	};
+
+	const disableNarrow = async (ctx: ExtensionContext): Promise<string> => {
+		update({ enabled: false });
+		abortJob();
+		staged = undefined;
+		stage.clear();
+		const target = resolveTarget(ctx);
+		if (target && isNarrowSelected(ctx)) await pi.setModel(target);
+		unregister();
+		return "sliding window off";
+	};
+
+	const forceSwapNow = (ctx: ExtensionContext) => {
+		const entries = ctx.sessionManager.getBranch().filter((e) => e.type !== "compaction");
+		const turns = entries.map(entryToTurn).filter((t): t is RawTurn => t !== undefined);
+		startBaton(ctx, turns, ctx.getContextUsage()?.tokens ?? 0);
+	};
+
+	const inspectorData = (ctx: ExtensionContext): WindowInspectorData => {
+		const b = bounds(ctx);
+		const target = resolveTarget(ctx);
+		const usage = ctx.getContextUsage();
+		return {
+			enabled: isNarrowSelected(ctx) && config.enabled,
+			targetLabel: config.lastTarget ? `${config.lastTarget.provider}/${config.lastTarget.id}` : "(none)",
+			tokens: usage?.tokens ?? undefined,
+			contextWindow: target?.contextWindow ?? ctx.model?.contextWindow ?? 0,
+			softCeilingTokens: b.softCeilingTokens,
+			hardCeilingTokens: b.hardCeilingTokens,
+			keepRecentTokens: b.keepRecentTokens,
+			keepTail: config.keepTail,
+			epoch: ledger.epoch,
+			batonModel: config.batonModel,
+			batonThinkingLevel: config.batonThinkingLevel,
+			batonNote: lastBatonNote,
+			spillEnabled: config.spillEnabled,
+			stageReadSlices: config.stageReadSlices,
+			stagedCount: stage.list().length,
+			stagedBytes: stage.totalBytes(),
+			...(swapProbe ? { swapProbe } : {}),
+			refs: store ? store.listRecent(100) : [],
+		};
+	};
+
 	const bool = (v: string | undefined) => v === "on" || v === "true" || v === "1";
 
-	pi.registerCommand("narrow", {
-		description: "Narrow window: on | off | status | soft 136k | hard 180k | tail 30k|off | baton <provider/id|same|auto> | spill on|off | stage on|off | swap",
-		getArgumentCompletions: (prefix) =>
-			["on", "off", "status", "soft ", "hard ", "tail ", "baton ", "baton-thinking ", "spill ", "stage ", "swap"]
+	const windowCommand = {
+		description: "Sliding window: [inspect|refs|on|off|status|soft 136k|hard 180k|tail 30k|baton <id>|spill on|off|stage on|off|swap]",
+		getArgumentCompletions: (prefix: string) =>
+			["inspect", "refs", "on", "off", "status", "soft ", "hard ", "tail ", "baton ", "baton-thinking ", "spill ", "stage ", "swap"]
 				.filter((v) => v.startsWith(prefix.trim()))
 				.map((v) => ({ value: v, label: v })),
-		handler: async (args, ctx) => {
+		handler: async (args: string, ctx: ExtensionContext) => {
 			config = loadConfig(configPath);
-			const [verb = "status", ...rest] = args.trim().split(/\s+/);
+			const trimmed = args.trim();
+			const [verb = "", ...rest] = trimmed.split(/\s+/);
 			const arg = rest.join(" ");
 			const say = (m: string, level: "info" | "warning" | "error" = "info") => ctx.ui.notify(m, level);
 
+			if (verb === "" || verb === "inspect" || verb === "refs") {
+				if (!ctx.hasUI || typeof ctx.ui.custom !== "function") {
+					return say(statusText(ctx));
+				}
+				const initialTab: WindowTab = verb === "refs" ? "refs" : "window";
+				await openWindowInspector(ctx, {
+					data: inspectorData(ctx),
+					initialTab,
+					onRefresh: () => {
+						config = loadConfig(configPath);
+						return inspectorData(ctx);
+					},
+					onConfigure: async (patch: WindowConfigPatch) => {
+						const { enabled, ...restPatch } = patch;
+						if (Object.keys(restPatch).length > 0) update(restPatch);
+						if (enabled === true && !(isNarrowSelected(ctx) && config.enabled)) {
+							const msg = await enableNarrow(ctx);
+							if (msg.startsWith("Select a physical model")) throw new Error(msg);
+						} else if (enabled === false && (isNarrowSelected(ctx) || config.enabled)) {
+							await disableNarrow(ctx);
+						}
+						return inspectorData(ctx);
+					},
+					onForceSwap: () => {
+						forceSwapNow(ctx);
+						return inspectorData(ctx);
+					},
+				});
+				return;
+			}
+
 			switch (verb) {
 				case "on": {
-					const current = ctx.model && ctx.model.api !== VIRTUAL_API ? ctx.model : undefined;
-					const target = current ?? resolveTarget(ctx);
-					if (!target) return say("Select a physical model first, then /narrow on.", "warning");
-					update({ enabled: true, lastTarget: { provider: target.provider, id: target.id } });
-					registeredFingerprint = undefined;
-					register(target as Model<Api>);
-					const vm = ctx.modelRegistry.find(VIRTUAL_PROVIDER, VIRTUAL_ID);
-					if (!vm || !(await pi.setModel(vm))) return say("Could not select narrow/active.", "error");
-					return say(`narrow on → ${target.provider}/${target.id}`);
+					try {
+						const msg = await enableNarrow(ctx);
+						return say(msg, msg.startsWith("Select a physical model") ? "warning" : "info");
+					} catch (err) {
+						return say(err instanceof Error ? err.message : String(err), "error");
+					}
 				}
-				case "off": {
-					update({ enabled: false });
-					abortJob();
-					staged = undefined;
-					stage.clear();
-					const target = resolveTarget(ctx);
-					if (target && isNarrowSelected(ctx)) await pi.setModel(target);
-					unregister();
-					return say("narrow off");
-				}
+				case "off":
+					return say(await disableNarrow(ctx));
 				case "soft":
 				case "hard":
 				case "tail": {
@@ -510,7 +592,7 @@ export default function piNarrow(pi: ExtensionAPI) {
 						return say("tail off: swaps drop to a clean baton");
 					}
 					const n = parseTokenCount(arg);
-					if (!n) return say(`Usage: /narrow ${verb} 136k`, "warning");
+					if (!n) return say(`Usage: /window ${verb} 136k`, "warning");
 					update(verb === "soft" ? { softCeilingTokens: n } : verb === "hard" ? { hardCeilingTokens: n } : { keepRecentTokens: n, keepTail: true });
 					return say(statusText(ctx));
 				}
@@ -528,10 +610,7 @@ export default function piNarrow(pi: ExtensionAPI) {
 					update({ stageReadSlices: bool(arg) });
 					return say(`stage ${config.stageReadSlices ? "on" : "off"}`);
 				case "swap": {
-					// Force a baton at the next turn boundary regardless of ceiling.
-					const entries = ctx.sessionManager.getBranch().filter((e) => e.type !== "compaction");
-					const turns = entries.map(entryToTurn).filter((t): t is RawTurn => t !== undefined);
-					startBaton(ctx, turns, ctx.getContextUsage()?.tokens ?? 0);
+					forceSwapNow(ctx);
 					return say(`baton: ${lastBatonNote}. It swaps at the next turn boundary once above the soft ceiling.`);
 				}
 				case "dealer-sealed":
@@ -540,9 +619,17 @@ export default function piNarrow(pi: ExtensionAPI) {
 						return say(`closed dealer ${arg}`);
 					}
 					return undefined;
-				default:
+				case "status":
 					return say(statusText(ctx));
+				default:
+					return say(`Unknown /window argument "${trimmed}" (expected inspect | refs | on | off | status | soft | hard | tail | baton | spill | stage | swap)`, "warning");
 			}
 		},
+	};
+
+	pi.registerCommand("window", windowCommand);
+	pi.registerCommand("narrow", {
+		...windowCommand,
+		description: "Alias for /window (sliding window inspector and controls)",
 	});
 }

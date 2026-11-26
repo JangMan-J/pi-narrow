@@ -1,0 +1,162 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  parseTokenInput,
+  plainWindowTheme,
+  type WindowInspectorData,
+  WindowInspectorOverlay,
+} from "../src/tui/window-inspector.ts";
+
+function sampleData(overrides: Partial<WindowInspectorData> = {}): WindowInspectorData {
+  return {
+    enabled: true,
+    targetLabel: "antigravity/gemini-4-carbon",
+    tokens: 48_000,
+    contextWindow: 1_000_000,
+    softCeilingTokens: 136_000,
+    hardCeilingTokens: 180_000,
+    keepRecentTokens: 30_000,
+    keepTail: true,
+    epoch: 2,
+    batonModel: "meta/muse-ember-1.0",
+    batonThinkingLevel: "off",
+    batonNote: "idle",
+    spillEnabled: true,
+    stageReadSlices: true,
+    stagedCount: 1,
+    stagedBytes: 8_192,
+    refs: [
+      {
+        ref: "ref:abc12345",
+        sha256: "abc12345deadbeef",
+        toolName: "read",
+        byteLen: 12_288,
+        lineCount: 310,
+        sourcePath: "src/daemon/runtime.ts",
+        createdAtMs: 1_700_000_000_000,
+      },
+      {
+        ref: "ref:def67890",
+        sha256: "def67890cafebabe",
+        toolName: "bash",
+        byteLen: 24_576,
+        lineCount: 640,
+        label: "npm test",
+        createdAtMs: 1_700_000_001_000,
+      },
+    ],
+    ...overrides,
+  };
+}
+
+const flush = () => new Promise((r) => setTimeout(r, 15));
+
+describe("parseTokenInput", () => {
+  it("parses k/m suffixes, plain integers, and off/0 when allowed", () => {
+    expect(parseTokenInput("80k")).toBe(80_000);
+    expect(parseTokenInput("1.5m")).toBe(1_500_000);
+    expect(parseTokenInput("136,000")).toBe(136_000);
+    expect(parseTokenInput("off", false)).toBeUndefined();
+    expect(parseTokenInput("off", true)).toBe(0);
+    expect(parseTokenInput("0", true)).toBe(0);
+    expect(parseTokenInput("bogus")).toBeUndefined();
+  });
+});
+
+describe("WindowInspectorOverlay", () => {
+  it("renders the shared frame with title, badge, tabs, controls, status, and keys", () => {
+    const overlay = new WindowInspectorOverlay({ data: sampleData(), theme: plainWindowTheme });
+    const lines = overlay.render(100);
+    const out = lines.join("\n");
+    expect(lines[0]).toContain("Window Inspector");
+    expect(lines[0]).toContain("on · 2 refs");
+    expect(lines[1]).toContain("Window");
+    expect(lines[1]).toContain("Spilled Refs");
+    expect(out).toContain("Sliding window");
+    expect(out).toContain("Soft cap");
+    expect(out).toContain("136k");
+    expect(out).toContain("48k / 1M (5%) · epoch 2 · idle");
+    expect(out).toContain("Ctrl+T on/off");
+  });
+
+  it("toggles sliding window with Space and Ctrl+T", async () => {
+    const onConfigure = vi.fn(async (patch) => sampleData(patch));
+    const overlay = new WindowInspectorOverlay({ data: sampleData(), onConfigure });
+    overlay.handleInput(" ");
+    await flush();
+    expect(onConfigure).toHaveBeenCalledWith({ enabled: false });
+    expect(overlay.getData().enabled).toBe(false);
+
+    overlay.handleInput("\x14"); // Ctrl+T
+    await flush();
+    expect(onConfigure).toHaveBeenLastCalledWith({ enabled: true });
+  });
+
+  it("supports inline numeric editing for Soft cap and Tail -> off", async () => {
+    const onConfigure = vi.fn(async (patch) => sampleData(patch));
+    const overlay = new WindowInspectorOverlay({ data: sampleData(), onConfigure });
+
+    // Move to Soft cap (row 1), press Enter, replace draft with 96k
+    overlay.handleInput("\x1b[B"); // Down
+    overlay.handleInput("\r"); // Enter -> editing "136k"
+    expect(overlay.isEditing()).toBe(true);
+    for (let i = 0; i < 4; i++) overlay.handleInput("\x7f"); // Backspace x4
+    for (const ch of "96k") overlay.handleInput(ch);
+    overlay.handleInput("\r");
+    await flush();
+    expect(onConfigure).toHaveBeenCalledWith({ softCeilingTokens: 96_000 });
+
+    // Move to Tail (row 3), enter "off"
+    overlay.handleInput("\x1b[B");
+    overlay.handleInput("\x1b[B");
+    overlay.handleInput("\r");
+    for (let i = 0; i < 3; i++) overlay.handleInput("\x7f");
+    for (const ch of "off") overlay.handleInput(ch);
+    overlay.handleInput("\r");
+    await flush();
+    expect(onConfigure).toHaveBeenLastCalledWith({ keepTail: false });
+  });
+
+  it("cycles batonThinkingLevel and triggers forceSwap", async () => {
+    const onConfigure = vi.fn(async (patch) => sampleData(patch));
+    const onForceSwap = vi.fn(async () => sampleData({ batonNote: "preparing via muse" }));
+    const overlay = new WindowInspectorOverlay({ data: sampleData(), onConfigure, onForceSwap });
+
+    // Row 5 = Baton thinking
+    for (let i = 0; i < 5; i++) overlay.handleInput("\x1b[B");
+    overlay.handleInput(" ");
+    await flush();
+    expect(onConfigure).toHaveBeenCalledWith({ batonThinkingLevel: "minimal" });
+
+    // Row 8 = Force baton swap
+    for (let i = 0; i < 3; i++) overlay.handleInput("\x1b[B");
+    overlay.handleInput("\r");
+    await flush();
+    expect(onForceSwap).toHaveBeenCalledTimes(1);
+    expect(overlay.getData().batonNote).toBe("preparing via muse");
+  });
+
+  it("switches to Spilled Refs tab, fuzzy-filters refs, refreshes, and closes on Esc", async () => {
+    const onRefresh = vi.fn(async () => sampleData({ epoch: 3 }));
+    const onClose = vi.fn();
+    const overlay = new WindowInspectorOverlay({ data: sampleData(), onRefresh, onClose });
+
+    overlay.handleInput("\t"); // Tab -> Spilled Refs
+    expect(overlay.getActiveTab()).toBe("refs");
+    let out = overlay.render(100).join("\n");
+    expect(out).toContain("src/daemon/runtime.ts");
+    expect(out).toContain("npm test");
+
+    for (const ch of "runtime") overlay.handleInput(ch);
+    out = overlay.render(100).join("\n");
+    expect(out).toContain("src/daemon/runtime.ts");
+    expect(out).not.toContain("npm test");
+
+    overlay.handleInput("\x12"); // Ctrl+R
+    await flush();
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    expect(overlay.getData().epoch).toBe(3);
+
+    overlay.handleInput("\x1b"); // Esc
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});
