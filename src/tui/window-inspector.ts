@@ -588,7 +588,7 @@ export class WindowInspectorOverlay implements Component, Focusable {
     const inputWidth = Math.max(10, width - 2);
     const inputLine =
       this.activeTab === "refs"
-        ? `${this.theme.fg("accent", "› ")}${this.input.render(inputWidth - 2)[0] ?? ""}`
+        ? `  ${this.input.render(inputWidth - 2)[0] ?? ""}`
         : undefined;
 
     const { header, emptyMessage } = tabHeader(this.activeTab);
