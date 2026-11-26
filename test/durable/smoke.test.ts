@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { Harness, MemoryStorage, createRegistry, defineExtension, GenerationTask, ToolTask, hook } from "@earendil-works/pi-durable";
-import { BatonStateDoc, withVirtualModelRouting } from "@earendil-works/pi-durable/virtual-models";
+import { withVirtualModelRouting } from "@earendil-works/pi-virtual-models";
+import { BatonStateDoc } from "@earendil-works/pi-virtual-models/durable";
 
 describe("pi-durable resolves from fork source", () => {
 	it("exposes the harness and the migrated virtual-model substrate", () => {

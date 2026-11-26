@@ -7,7 +7,7 @@ import {
 	type Message,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import { withVirtualModelRouting } from "@earendil-works/pi-ai/virtual-models";
+import { withVirtualModelRouting } from "@earendil-works/pi-virtual-models";
 import {
 	createRegistry,
 	defineExtension,
@@ -18,7 +18,7 @@ import {
 	ToolResultEntry,
 	UsageDoc,
 } from "@earendil-works/pi-durable";
-import { BatonStateDoc } from "@earendil-works/pi-durable/virtual-models";
+import { BatonStateDoc } from "@earendil-works/pi-virtual-models/durable";
 import { obj, str } from "@earendil-works/pi-schema";
 import { describe, expect, it } from "vitest";
 import { narrowDurable } from "../../durable.ts";

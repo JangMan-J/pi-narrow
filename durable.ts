@@ -1,6 +1,6 @@
 /**
  * pi-narrow for pi-durable: the same sliding window as the stock-pi entry, on the substrate in
- * `@earendil-works/pi-durable/virtual-models`.
+ * `@earendil-works/pi-virtual-models`.
  *
  *   const narrow = narrowDurable({ target, config: { softCeilingTokens: 136_000 } });
  *   const models = withVirtualModelRouting(baseModels, { models: [narrow.virtualModel] });
@@ -35,7 +35,8 @@ import {
 	type NextTaskState,
 	ToolTask,
 } from "@earendil-works/pi-durable";
-import { attachVirtualRequestScope, BatonStateDoc, type VirtualModelDefinition } from "@earendil-works/pi-durable/virtual-models";
+import { attachVirtualRequestScope, type VirtualModelDefinition } from "@earendil-works/pi-virtual-models";
+import { BatonStateDoc } from "@earendil-works/pi-virtual-models/durable";
 import { int, obj, opt, str } from "@earendil-works/pi-schema";
 import {
 	blockText,

@@ -1,23 +1,55 @@
 /**
  * Runs the pi-durable entry against the fork's SOURCE with the fork's own workspace aliases.
- * Needs a fork checkout set up with `.fork/install-tests.sh` (node_modules + build) next to this repo (../pi).
+ * Needs a fork checkout set up with `.fork/install-tests.sh` (node_modules + build) at $PI_FORK_DIR or ../pi.
  */
+import { resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { mergeConfig } from "vite";
 import { defineConfig } from "vitest/config";
-// Static so vite bundles it and resolves `vitest` from this repo.
-import base from "../pi/vitest.base.ts";
 
-export default mergeConfig(
-	base,
-	defineConfig({
-		resolve: {
-			conditions: ["source"],
-			alias: [
-				{ find: /^@earendil-works\/pi-durable$/, replacement: new URL("../pi/packages/durable/src/index.ts", import.meta.url).pathname },
-				{ find: /^@earendil-works\/pi-durable\/testing$/, replacement: new URL("../pi/packages/durable/src/testing/index.ts", import.meta.url).pathname },
-			],
-		},
-		ssr: { resolve: { conditions: ["source"] } },
-		test: { include: ["test/durable/**/*.test.ts"], environment: "node", testTimeout: 30_000 },
-	}),
-);
+const forkRoot = process.env.PI_FORK_DIR
+	? resolve(process.env.PI_FORK_DIR)
+	: fileURLToPath(new URL("../pi", import.meta.url));
+
+export default defineConfig(async () => {
+	const { default: base } = (await import(pathToFileURL(resolve(forkRoot, "vitest.base.ts")).href)) as {
+		default: Record<string, unknown>;
+	};
+	return mergeConfig(
+		base,
+		defineConfig({
+			resolve: {
+				conditions: ["source"],
+				alias: [
+					{ find: /^@earendil-works\/pi-durable$/, replacement: resolve(forkRoot, "packages/durable/src/index.ts") },
+					{
+						find: /^@earendil-works\/pi-durable\/testing$/,
+						replacement: resolve(forkRoot, "packages/durable/src/testing/index.ts"),
+					},
+					{
+						find: /^@earendil-works\/pi-virtual-models$/,
+						replacement: resolve(forkRoot, "packages/virtual-models/src/index.ts"),
+					},
+					{
+						find: /^@earendil-works\/pi-virtual-models\/study-notes$/,
+						replacement: resolve(forkRoot, "packages/virtual-models/src/study-notes.ts"),
+					},
+					{
+						find: /^@earendil-works\/pi-virtual-models\/durable$/,
+						replacement: resolve(forkRoot, "packages/virtual-models/src/durable/index.ts"),
+					},
+					{
+						find: /^@earendil-works\/pi-virtual-models\/sliding-window$/,
+						replacement: resolve(forkRoot, "packages/virtual-models/src/sliding-window/index.ts"),
+					},
+					{
+						find: /^@earendil-works\/pi-virtual-models\/sliding-window\/node$/,
+						replacement: resolve(forkRoot, "packages/virtual-models/src/sliding-window/node.ts"),
+					},
+				],
+			},
+			ssr: { resolve: { conditions: ["source"] } },
+			test: { include: ["test/durable/**/*.test.ts"], environment: "node", testTimeout: 30_000 },
+		}),
+	);
+});

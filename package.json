@@ -35,6 +35,7 @@
     "@earendil-works/pi-durable": "*",
     "@earendil-works/pi-schema": "*",
     "@earendil-works/pi-tui": "*",
+    "@earendil-works/pi-virtual-models": "*",
     "typebox": "*",
     "@earendil-works/chord": "*"
   },
@@ -49,6 +50,9 @@
       "optional": true
     },
     "@earendil-works/pi-tui": {
+      "optional": true
+    },
+    "@earendil-works/pi-virtual-models": {
       "optional": true
     },
     "typebox": {
@@ -68,6 +72,7 @@
     "@earendil-works/pi-schema": "file:../pi/packages/schema",
     "@earendil-works/pi-telemetry": "file:../pi/packages/telemetry",
     "@earendil-works/pi-tui": "file:../pi/packages/tui",
+    "@earendil-works/pi-virtual-models": "file:../pi/packages/virtual-models",
     "@types/node": "~22.19.0",
     "typebox": "^1.0.0",
     "typescript": "^6.0.2",
