@@ -223,7 +223,8 @@ describe("baton model resolution", () => {
 		expect(r?.model.id).toBe("claude-haiku-5-5");
 		expect(r?.source).toBe("same-provider-fast");
 	});
-	it("honors same", () => {
+	it("honors same and self", () => {
 		expect(resolveBatonModel("same", "off", all[3], lookup)?.model.id).toBe("claude-opus-5-5");
+		expect(resolveBatonModel("self", "off", all[3], lookup)?.model.id).toBe("claude-opus-5-5");
 	});
 });

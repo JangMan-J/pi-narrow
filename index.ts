@@ -10,7 +10,7 @@
  *
  * All knobs live in ~/.pi/agent/narrow.json and /narrow.
  */
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
@@ -127,6 +127,11 @@ export default function piNarrow(pi: ExtensionAPI) {
 	let registeredFingerprint: string | undefined;
 
 	const openStore = () => (store ??= new NarrowArtifactStore(defaultArtifactsDbPath()));
+	const existingStore = (): NarrowArtifactStore | undefined => {
+		if (store) return store;
+		if (existsSync(defaultArtifactsDbPath())) return openStore();
+		return undefined;
+	};
 	const isNarrowSelected = (ctx: ExtensionContext) => ctx.model?.provider === VIRTUAL_PROVIDER && ctx.model.id === VIRTUAL_ID;
 
 	const resolveTarget = (ctx: ExtensionContext): Model<Api> | undefined => {
@@ -205,6 +210,18 @@ export default function piNarrow(pi: ExtensionAPI) {
 		const target = resolveTarget(ctx);
 		if (config.enabled) {
 			if (target) register(target);
+			const branch = ctx.sessionManager.getBranch?.() ?? [];
+			const hasConversation = branch.some((e) => e.type === "message");
+			if (
+				!isNarrowSelected(ctx) &&
+				config.lastTarget &&
+				!hasConversation &&
+				ctx.model?.provider === config.lastTarget.provider &&
+				ctx.model?.id === config.lastTarget.id
+			) {
+				const vm = ctx.modelRegistry.find(VIRTUAL_PROVIDER, VIRTUAL_ID);
+				if (vm) await pi.setModel(vm);
+			}
 		} else {
 			unregister();
 		}
@@ -455,12 +472,14 @@ export default function piNarrow(pi: ExtensionAPI) {
 				: swapProbe && swapProbe.actual === undefined
 					? `~${formatTokens(swapProbe.estimated)} (projected)`
 					: "?";
+		const s = existingStore();
+		const refStats = s ? s.stats() : { count: 0, totalBytes: 0 };
 		return [
 			`narrow ${isNarrowSelected(ctx) && config.enabled ? "ON" : "off"} • target ${target}`,
 			`window  soft ${formatTokens(b.softCeilingTokens)} • hard ${formatTokens(b.hardCeilingTokens)} • tail ${config.keepTail ? formatTokens(b.keepRecentTokens) : "off (clean baton)"} • now ${nowText}`,
 			...(swapProbe ? [`swap    epoch ${swapProbe.epoch}: predicted ${formatTokens(swapProbe.estimated)} → ${swapProbe.actual !== undefined ? `actual ${formatTokens(swapProbe.actual)} (${swapErrorPct(swapProbe)! >= 0 ? "+" : ""}${swapErrorPct(swapProbe)}% error)` : "awaiting first response"}`] : []),
 			`baton   ${config.batonModel} (${config.batonThinkingLevel}) • ${lastBatonNote} • epoch ${ledger.epoch}`,
-			`spill   ${config.spillEnabled ? "on" : "off"} • default ${formatBytes(config.spillThresholdBytes)} • read ${formatBytes(config.readSpillThresholdBytes)} • search ${formatBytes(config.searchSpillThresholdBytes)}`,
+			`spill   ${config.spillEnabled ? "on" : "off"} • default ${formatBytes(config.spillThresholdBytes)} • read ${formatBytes(config.readSpillThresholdBytes)} • search ${formatBytes(config.searchSpillThresholdBytes)} • ${refStats.count} refs (${formatBytes(refStats.totalBytes)}) saved`,
 			`stage   ${config.stageReadSlices ? "on" : "off"} • ${stage.list().length} slice(s) ${formatBytes(stage.totalBytes())}`,
 		].join("\n");
 	};
@@ -505,6 +524,8 @@ export default function piNarrow(pi: ExtensionAPI) {
 		const b = bounds(ctx);
 		const target = resolveTarget(ctx);
 		const usage = ctx.getContextUsage();
+		const s = existingStore();
+		const refStats = s ? s.stats() : { count: 0, totalBytes: 0 };
 		return {
 			enabled: isNarrowSelected(ctx) && config.enabled,
 			targetLabel: config.lastTarget ? `${config.lastTarget.provider}/${config.lastTarget.id}` : "(none)",
@@ -519,11 +540,16 @@ export default function piNarrow(pi: ExtensionAPI) {
 			batonThinkingLevel: config.batonThinkingLevel,
 			batonNote: lastBatonNote,
 			spillEnabled: config.spillEnabled,
+			spillThresholdBytes: config.spillThresholdBytes,
+			readSpillThresholdBytes: config.readSpillThresholdBytes,
+			searchSpillThresholdBytes: config.searchSpillThresholdBytes,
 			stageReadSlices: config.stageReadSlices,
 			stagedCount: stage.list().length,
 			stagedBytes: stage.totalBytes(),
 			...(swapProbe ? { swapProbe } : {}),
-			refs: store ? store.listRecent(100) : [],
+			refs: s ? s.listRecent(500) : [],
+			refsTotalCount: refStats.count,
+			refsTotalBytes: refStats.totalBytes,
 		};
 	};
 

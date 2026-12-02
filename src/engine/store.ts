@@ -280,6 +280,19 @@ export class NarrowArtifactStore {
     return rows.map((r) => this.rowToMeta(r));
   }
 
+  stats(): { count: number; totalBytes: number } {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS count, COALESCE(SUM(byte_len), 0) AS total_bytes
+         FROM artifact_blobs`,
+      )
+      .get() as { count?: number; total_bytes?: number } | undefined;
+    return {
+      count: Number(row?.count ?? 0),
+      totalBytes: Number(row?.total_bytes ?? 0),
+    };
+  }
+
   recall(options: RecallOptions): RecallResult {
     const meta = this.getMeta(options.ref);
     if (!meta) {

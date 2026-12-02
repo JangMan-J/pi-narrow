@@ -36,7 +36,7 @@ export function resolveBatonModel(
 				: available.find((m) => m.id === s);
 		if (hit) return { model: hit, thinkingLevel, source: "configured" };
 	}
-	if (s === "same" && active && active.api !== "pi-virtual") return { model: active, thinkingLevel, source: "active-fallback" };
+	if ((s === "same" || s === "self") && active && active.api !== "pi-virtual") return { model: active, thinkingLevel, source: "active-fallback" };
 	if (active && active.api !== "pi-virtual") {
 		const sameProvider = available.filter((m) => m.provider === active.provider);
 		for (const frag of FAST_FRAGMENTS) {

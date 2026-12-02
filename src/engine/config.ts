@@ -71,10 +71,10 @@ export const DEFAULT_CONFIG: NarrowConfig = {
   sliceTtlTurns: 2,
 };
 
-export const SOFT_CEILING_STEPS = [64_000, 80_000, 96_000, 112_000, 136_000, 160_000, 192_000, 224_000] as const;
-export const TAIL_TOKENS_STEPS = [12_000, 20_000, 24_000, 30_000, 40_000, 48_000, 64_000] as const;
-export const HARD_CEILING_STEPS = [112_000, 148_000, 164_000, 180_000, 210_000, 240_000] as const;
-export const SPILL_BYTES_STEPS = [4_096, 6_144, 8_192, 12_288, 16_384, 32_768] as const;
+export const SOFT_CEILING_STEPS = [64_000, 80_000, 96_000, 112_000, 136_000, 160_000, 192_000, 224_000, 256_000, 350_000, 500_000] as const;
+export const TAIL_TOKENS_STEPS = [12_000, 20_000, 24_000, 30_000, 40_000, 48_000, 60_000, 80_000, 112_000] as const;
+export const HARD_CEILING_STEPS = [112_000, 148_000, 164_000, 180_000, 210_000, 256_000, 320_000, 450_000, 650_000] as const;
+export const SPILL_BYTES_STEPS = [2_048, 4_096, 6_144, 8_192, 12_288, 16_384, 32_768, 65_536] as const;
 export const BATON_THINKING_STEPS: readonly BatonThinkingLevel[] = ["off", "minimal", "low"];
 
 export function defaultAgentDir(env: Record<string, string | undefined> = process.env): string {

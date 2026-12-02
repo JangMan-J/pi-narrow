@@ -127,12 +127,39 @@ describe("WindowInspectorOverlay", () => {
     await flush();
     expect(onConfigure).toHaveBeenCalledWith({ batonThinkingLevel: "minimal" });
 
-    // Row 8 = Force baton swap
-    for (let i = 0; i < 3; i++) overlay.handleInput("\x1b[B");
+    // Row 11 = Force baton swap
+    for (let i = 0; i < 6; i++) overlay.handleInput("\x1b[B");
     overlay.handleInput("\r");
     await flush();
     expect(onForceSwap).toHaveBeenCalledTimes(1);
     expect(overlay.getData().batonNote).toBe("preparing via muse");
+  });
+
+  it("handles Kitty CSI-u digits, Left/Right preset stepping, and total refs badge", async () => {
+    const onConfigure = vi.fn(async (patch) => sampleData(patch));
+    const overlay = new WindowInspectorOverlay({
+      data: sampleData({ refsTotalCount: 301, refsTotalBytes: 4_208_396 }),
+      theme: plainWindowTheme,
+      onConfigure,
+    });
+    expect(overlay.render(100)[0]).toContain("on · 301 refs (4.0 MiB)");
+
+    // Left/Right on Soft cap steps presets cleanly without switching tabs.
+    overlay.handleInput("\x1b[B"); // Soft cap (136k)
+    overlay.handleInput("\x1b[C"); // Right -> 160k
+    await flush();
+    expect(overlay.getActiveTab()).toBe("window");
+    expect(onConfigure).toHaveBeenCalledWith({ softCeilingTokens: 160_000 });
+
+    // Typing Kitty CSI-u digit '9', '6', 'k' works when editing Soft cap.
+    overlay.handleInput("\r");
+    for (let i = 0; i < 4; i++) overlay.handleInput("\x7f");
+    overlay.handleInput("\x1b[57u"); // '9'
+    overlay.handleInput("\x1b[54u"); // '6'
+    overlay.handleInput("\x1b[107u"); // 'k'
+    overlay.handleInput("\x1b[13u"); // Enter
+    await flush();
+    expect(onConfigure).toHaveBeenLastCalledWith({ softCeilingTokens: 96_000 });
   });
 
   it("switches to Spilled Refs tab, fuzzy-filters refs, refreshes, and closes on Esc", async () => {
