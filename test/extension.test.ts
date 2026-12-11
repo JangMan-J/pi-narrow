@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import piNarrow from "../index.ts";
 import {
@@ -108,7 +109,9 @@ function setup(config: Record<string, unknown>) {
 	const handlers = new Map<string, (e: any, c: any) => any>();
 	const commands = new Map<string, (args: string, c: any) => Promise<void>>();
 	let command: ((args: string, c: any) => Promise<void>) | undefined;
-	const usage: unknown[] = [];
+	const usage: Parameters<ExtensionAPI["appendUsage"]>[0][] = [];
+	const savedLedgers: { turnCount: number }[] = [];
+	let route: ((req: { purpose: string }, context: unknown) => { ephemeralTail?: string }) | undefined;
 	const calls: string[] = [];
 	const pi: any = {
 		on: (name: string, fn: any) => handlers.set(name, fn),
@@ -117,10 +120,19 @@ function setup(config: Record<string, unknown>) {
 			commands.set(n, o.handler);
 			command = o.handler;
 		},
-		registerVirtualModel: () => calls.push("register"),
-		unregisterVirtualModel: () => calls.push("unregister"),
-		appendEntry: () => calls.push("appendEntry"),
-		appendUsage: (...a: unknown[]) => usage.push(a),
+		registerVirtualModel: (model: { route: NonNullable<typeof route> }) => {
+			route = model.route;
+			calls.push("register");
+		},
+		unregisterVirtualModel: () => {
+			route = undefined;
+			calls.push("unregister");
+		},
+		appendEntry: (_type: string, ledger: { turnCount: number }) => {
+			savedLedgers.push(ledger);
+			calls.push("appendEntry");
+		},
+		appendUsage: (record: Parameters<ExtensionAPI["appendUsage"]>[0]) => usage.push(record),
 		setModel: async (m: unknown) => {
 			ctx.model = m;
 			return true;
@@ -159,8 +171,8 @@ function setup(config: Record<string, unknown>) {
 		sourceEntry: { type: "message", id, message: { role: "user", content: text } },
 		messages: [{ role: "user", content: text }],
 	});
-	const assistant = (id: string, tokens: number, stopReason = "stop") => {
-		const message = { role: "assistant", stopReason, content: [{ type: "text", text: WORDS }], usage: { input: tokens, cacheRead: 0, cacheWrite: 0 } };
+	const assistant = (id: string, tokens: number, stopReason = "stop", text = WORDS) => {
+		const message = { role: "assistant", stopReason, content: [{ type: "text", text }], usage: { input: tokens, cacheRead: 0, cacheWrite: 0 } };
 		return { sourceEntry: { type: "message", id, message }, messages: [message] };
 	};
 	const turnEnd = (entries: any[], tokens: number, stopReason = "stop") => {
@@ -200,8 +212,10 @@ function setup(config: Record<string, unknown>) {
 		ctx,
 		activeTools: () => activeTools,
 		calls,
-		fire: (name: string) => handlers.get(name)!({}, ctx),
+		fire: (name: string, event: Record<string, unknown> = {}) => handlers.get(name)?.(event, ctx),
+		route: (purpose = "continuation") => route!({ purpose }, ctx),
 		usage,
+		savedLedgers,
 		setUsage: (n: number | null) => (usageTokens = n),
 	};
 }
@@ -248,6 +262,7 @@ describe("narrow off is no extension", () => {
 	it("registers no virtual model and writes nothing when disabled", async () => {
 		const h = setup({ enabled: false });
 		await h.fire("session_start");
+		await h.turnEnd([h.user("u"), h.assistant("a", 41_000)], 41_000);
 		await h.fire("session_shutdown");
 		expect(h.calls).not.toContain("register");
 		expect(h.calls).not.toContain("appendEntry");
@@ -264,6 +279,48 @@ describe("narrow off is no extension", () => {
 		await h.fire("session_shutdown");
 		expect(h.calls).not.toContain("appendEntry");
 	});
+
+	it("counts only the turns when narrow was selected", async () => {
+		const h = setup({});
+		await h.fire("session_start");
+		const entries = [h.user("u"), h.assistant("a", 1000)];
+		await h.turnEnd(entries, 1000);
+		await h.run("off");
+		await h.turnEnd(entries, 1000);
+		await h.fire("session_shutdown");
+		expect(h.savedLedgers.map((ledger) => ledger.turnCount)).toEqual([1]);
+	});
+});
+
+describe("stock staged reads", () => {
+	it.each([1, 2])("serves a new read for %i successful requests across retries", async (ttl) => {
+		const h = setup({ sliceTtlTurns: ttl });
+		await h.fire("session_start");
+		const user = h.user("u");
+		const toolCall = h.assistant("request-read", 1000, "toolUse");
+		await h.fire("message_end", { message: toolCall.sourceEntry.message });
+		const spilled = await h.fire("tool_result", {
+			toolName: "read", input: { path: "sample.txt" }, content: [{ type: "text", text: WORDS }], isError: false,
+		});
+		expect(spilled.details.narrow.ref).toBeTruthy();
+		await h.fire("message_end", { message: { role: "toolResult" } });
+		await h.turnEnd([user, toolCall], 1000, "toolUse");
+
+		for (const stopReason of ["error", "aborted"]) {
+			const failed = h.assistant(stopReason, 0, stopReason);
+			await h.fire("message_end", { message: failed.sourceEntry.message });
+			await h.turnEnd([user, failed], 0, stopReason);
+			expect(h.route("retry").ephemeralTail).toContain(WORDS);
+		}
+		for (let i = 0; i < ttl; i++) {
+			expect(h.route().ephemeralTail).toContain(WORDS);
+			const reply = h.assistant(`reply-${i}`, 1000);
+			await h.fire("message_end", { message: reply.sourceEntry.message });
+			await h.turnEnd([user, reply], 1000);
+		}
+		expect(h.route().ephemeralTail).toBeUndefined();
+		await h.fire("session_shutdown");
+	});
 });
 
 describe("extension turn_end swap", () => {
@@ -274,7 +331,13 @@ describe("extension turn_end swap", () => {
 		// soft ceiling crossed: helper starts, nothing swaps yet
 		expect(await h.turnEnd(entries, 17_000)).toBeUndefined();
 		await settle();
-		expect(h.usage).toHaveLength(1); // helper spend recorded in the session ledger
+		expect(h.usage).toEqual([{
+			kind: "baton",
+			provider: "p",
+			model: "m",
+			usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20 },
+			note: expect.stringMatching(/^prose digest \d+ms$/),
+		}]);
 
 		// next boundary: the staged baton lands as a compaction entry that keeps a tail
 		const swap = await h.turnEnd([...entries, h.user("u4"), h.assistant("a4", 18_000)], 18_000);
@@ -312,12 +375,55 @@ describe("extension turn_end swap", () => {
 
 	it("burst fallback swaps with zero LLM calls and still keeps the in-flight exchange", async () => {
 		const h = setup({ keepTail: false });
-		const entries = [h.user("u1"), h.assistant("a1", 41_000, "toolUse")];
+		const entries = [h.user("old"), h.assistant("old-reply", 30_000), h.user("u1"), h.assistant("a1", 41_000, "toolUse")];
 		const swap = await h.turnEnd(entries, 41_000, "toolUse");
 		expect(swap.entries[0].type).toBe("compaction");
 		expect(swap.entries[0].firstKeptEntryId).toBe("u1");
 		expect(swap.entries[0].summary).toContain("burst-fallback");
 		expect(h.usage).toHaveLength(0);
+	});
+
+	it.each(["toolUse", "stop"])("keeps the cache when a %s turn can only drop system metadata", async (stopReason) => {
+		const h = setup({ keepTail: true });
+		const systemMessage = { role: "system", content: "System instructions" };
+		const entries = [
+			{ sourceEntry: { type: "message", id: "system", message: systemMessage }, messages: [systemMessage] },
+			h.user("u"), h.assistant("a", 17_000, stopReason),
+		];
+		expect(await h.turnEnd(entries, 17_000, stopReason)).toBeUndefined();
+		await settle();
+		expect(h.usage).toHaveLength(0);
+		expect(await h.turnEnd(entries, 41_000, stopReason)).toBeUndefined();
+		expect(await h.turnEnd(entries, 42_000, stopReason)).toBeUndefined();
+		expect(h.savedLedgers).toHaveLength(0);
+	});
+
+	it.each([17_000, 41_000])("at %i tokens keeps a prefix smaller than its replacement summary", async (tokens) => {
+		const h = setup({});
+		const entries = [
+			h.user("old", "hi"), h.assistant("old-reply", 100, "stop", "two words"),
+			h.user("kept", WORDS.repeat(2)), h.assistant("reply", tokens, "stop", "ok"),
+		];
+		expect(await h.turnEnd(entries, tokens)).toBeUndefined();
+		await settle();
+		const follow = [...entries, h.user("next", "go on"), h.assistant("next-reply", tokens, "stop", "ok")];
+		expect(await h.turnEnd(follow, tokens)).toBeUndefined();
+		expect(h.savedLedgers).toHaveLength(0);
+		if (tokens === 17_000) {
+			// A later exchange now ages out the large turn. A rejected tiny cut must not pin the old plan.
+			const grown = [...follow, h.user("latest", WORDS.repeat(2)), h.assistant("latest-reply", tokens, "stop", "ok")];
+			expect(await h.turnEnd(grown, tokens)).toBeUndefined();
+			await settle();
+			const draft = await h.turnEnd([...grown, h.user("again", "ok"), h.assistant("done", tokens, "stop", "ok")], tokens);
+			expect(draft?.entries[0].firstKeptEntryId).toBe("latest");
+		}
+	});
+
+	it("counts the new assistant reply when comparing a swap with the next unmodified request", async () => {
+		const h = setup({ keepTail: false });
+		const swap = await h.turnEnd([h.user("u", "hi"), h.assistant("reply", 41_000)], 41_000);
+		expect(swap?.entries[0].type).toBe("compaction");
+		expect(swap?.entries[0].firstKeptEntryId).toBeNull();
 	});
 
 	it("does nothing below the soft ceiling", async () => {

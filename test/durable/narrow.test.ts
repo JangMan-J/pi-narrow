@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
 	createModels,
@@ -18,6 +21,7 @@ import {
 	ToolResultEntry,
 	UsageDoc,
 } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { BatonStateDoc } from "@earendil-works/pi-virtual-models/durable";
 import { obj, str } from "@earendil-works/pi-schema";
 import { describe, expect, it } from "vitest";
@@ -53,7 +57,7 @@ async function setup(config: Record<string, unknown>, extraTools: unknown[] = []
 	registry.install(narrow.extension);
 	if (extraTools.length > 0) registry.install(defineExtension({ name: "app-tools", tools: extraTools as never }));
 
-	return { faux, routed, registry, narrow, wires: [] as TranscriptContext[], helperCalls: { n: 0 } };
+	return { faux, models, routed, registry, narrow, wires: [] as TranscriptContext[], helperCalls: { n: 0 } };
 }
 
 /** Each non-helper request gets the next scripted reply; the baton helper is answered by prompt content. */
@@ -103,6 +107,7 @@ describe("pi-narrow on pi-durable", () => {
 		// the fourth request: anchor first, then the handoff, then only what the digest does not cover
 		const wire = s.wires[3]!.messages;
 		const users = wire.filter((m) => m.role === "user").map(text);
+		expect(wire.find((m) => m.role === "user")).toEqual(s.wires[0]!.messages.find((m) => m.role === "user"));
 		expect(users[0]).toContain("UNO"); // anchorUser0: the first user message never changes
 		expect(users[1]).toContain("Conversational Prose Digest");
 		expect(users[1]).toContain("migrating a sliding window onto pi-durable");
@@ -142,10 +147,11 @@ describe("pi-narrow on pi-durable", () => {
 		harness.resume();
 		const root = await harness.root(ctx, { agent: { model: s.narrow.selection } });
 
-		await send(root, `UNO ${BIG}`); // one ~30k-token prompt: past the hard ceiling
+		await send(root, "UNO small anchor");
+		await send(root, `aged ${BIG}`); // one ~30k-token prompt: past the hard ceiling
 		await send(root, "DOS short"); // run start: deterministic fallback swap
 
-		const users = s.wires[1]!.messages.filter((m) => m.role === "user").map(text);
+		const users = s.wires[2]!.messages.filter((m) => m.role === "user").map(text);
 		expect(users[0]).toContain("UNO");
 		expect(users[1]).toContain("burst-fallback");
 		expect(users.at(-1)).toContain("DOS");
@@ -158,7 +164,151 @@ describe("pi-narrow on pi-durable", () => {
 		s.narrow.close();
 	});
 
-	it("spills a big read before it commits, stages the text for the next request, and recall returns exact lines", async () => {
+	it.each([28_000, 60_000])("keeps a large first user verbatim and defers work until another cut pays off (hard %i)", async (hardCeilingTokens) => {
+		const s = await setup({ keepTail: false, hardCeilingTokens });
+		scripted(s, [() => fauxAssistantMessage("ok")]);
+		const harness = await Harness.open(new MemoryStorage(), { models: s.routed, registry: s.registry }, ctx);
+		harness.resume();
+		try {
+			const root = await harness.root(ctx, { agent: { model: s.narrow.selection } });
+			await send(root, `first ${BIG}`);
+			await send(root, "one short follow-up");
+			await send(root, "another short follow-up");
+			expect(s.narrow.inspect(root.id)).toMatchObject({ epoch: 0, note: expect.stringContaining("holding window") });
+			expect(s.helperCalls.n).toBe(0);
+
+			await send(root, `aged ${FILLER}`);
+			const before = s.narrow.inspect(root.id).lastUsageTokens!;
+			await send(root, "enough older history to reclaim");
+			await settle();
+			await send(root, "continue");
+			await send(root, "stay warm");
+			const state = s.narrow.inspect(root.id);
+			expect(state.epoch).toBe(1);
+			expect(state.lastUsageTokens!).toBeLessThan(before - 4_000);
+			expect(s.helperCalls.n).toBe(hardCeilingTokens === 28_000 ? 0 : 1);
+			const firstUser = s.wires[0]!.messages.find((m) => m.role === "user");
+			for (const wire of s.wires) expect(wire.messages.find((m) => m.role === "user")).toEqual(firstUser);
+		} finally {
+			await harness.close(ctx);
+			s.narrow.close();
+		}
+	});
+
+	it("only narrows conversations selecting its virtual model and releases staged reads when switching away", async () => {
+		const file = "file contents\n".repeat(1_000);
+		const read = defineTool({
+			name: "read", description: "Read a file", parameters: obj({ path: str() }),
+			execute: async () => ({ output: [{ type: "text", text: file }] }),
+		});
+		const s = await setup({ keepTail: false, hardCeilingTokens: 28_000 }, [read]);
+		const physical = { provider: "p", modelId: "m1" };
+		const other = { ...s.narrow.virtualModel, id: "other" };
+		const routed = withVirtualModelRouting(s.models, { models: [s.narrow.virtualModel, other] });
+		const answer = () => fauxAssistantMessage("done");
+		const callRead = () => fauxAssistantMessage([fauxToolCall("read", { path: "fixture.txt" })], { stopReason: "toolUse" });
+		scripted(s, [answer, answer, callRead, answer, answer, callRead, answer, answer, answer]);
+		const harness = await Harness.open(new MemoryStorage(), { models: routed, registry: s.registry }, ctx);
+		harness.resume();
+		try {
+			const root = await harness.root(ctx, { agent: { model: physical } });
+			await send(root, "small anchor");
+			await send(root, `large history ${BIG}`);
+			await send(root, "read in the physical model");
+			const entries = await history(root);
+			expect(text(entries.find((e) => ToolResultEntry.is(e))?.model?.[0])).toBe(file);
+			await root.configure({ model: { provider: other.provider, modelId: other.id } }, ctx);
+			await send(root, "continue in another virtual model");
+			expect((await history(root)).filter((e) => ResetEntry.is(e))).toHaveLength(0);
+			expect(s.narrow.inspect(root.id)).toMatchObject({ lastUsageTokens: undefined, ledger: { turnCount: 0, filesRead: [] } });
+
+			await root.configure({ model: s.narrow.selection }, ctx);
+			await send(root, "read in narrow");
+			expect(s.narrow.inspect(root.id)).toMatchObject({ epoch: 1, stagedSlices: 1 });
+			expect(text(s.wires.at(-1)!.messages.at(-1))).toContain("narrow_working_slice");
+			await root.configure({ model: physical }, ctx);
+			await send(root, "back to physical");
+			expect(s.narrow.inspect(root.id).stagedSlices).toBe(0);
+			await root.configure({ model: s.narrow.selection }, ctx);
+			await send(root, "narrow again");
+			expect(text(s.wires.at(-1)!.messages.at(-1))).toBe("narrow again");
+		} finally {
+			await harness.close(ctx);
+			s.narrow.close();
+		}
+	});
+
+	it("resumes from the persisted model selection and preserves the original anchor across reopening", async ({ onTestFinished }) => {
+		const dir = mkdtempSync(join(tmpdir(), "narrow-durable-restart-"));
+		onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+		const path = join(dir, "session.sqlite");
+		const config = { keepTail: false, hardCeilingTokens: 28_000 };
+		const first = await setup(config);
+		scripted(first, [() => fauxAssistantMessage("ok")]);
+		const h1 = await Harness.open(await openNodeSqliteStorage(path), { models: first.routed, registry: first.registry }, ctx);
+		h1.resume();
+		const opened = await h1.root(ctx, { agent: { model: first.narrow.selection } });
+		try {
+			await send(opened, "original anchor");
+			await send(opened, BIG);
+			await send(opened, "first useful reset");
+			expect(first.narrow.inspect(opened.id).epoch).toBe(1);
+			await opened.configure({ model: { provider: "p", modelId: "m1" } }, ctx);
+			await send(opened, BIG);
+		} finally {
+			await h1.close(ctx);
+			first.narrow.close();
+		}
+
+		const next = await setup(config);
+		scripted(next, [() => fauxAssistantMessage("ok")]);
+		const h2 = await Harness.open(await openNodeSqliteStorage(path), { models: next.routed, registry: next.registry }, ctx);
+		h2.resume();
+		try {
+			const reopened = (await h2.conversation(opened.id, ctx))!;
+			await send(reopened, "continue the physical model");
+			expect((await h2.snapshot(BatonStateDoc, opened.id, ctx))?.epoch).toBe(1);
+			expect(next.narrow.inspect(opened.id).lastUsageTokens).toBeUndefined();
+			await reopened.configure({ model: next.narrow.selection }, ctx);
+			await send(reopened, "narrow the accumulated history");
+			expect(next.narrow.inspect(opened.id).epoch).toBe(2);
+			expect(next.wires.at(-1)!.messages.find((m) => m.role === "user")).toEqual(first.wires[0]!.messages.find((m) => m.role === "user"));
+		} finally {
+			await h2.close(ctx);
+			next.narrow.close();
+		}
+	});
+
+	it.each(["model switch", "external reset"])("records a completed helper once when its cut becomes obsolete (%s)", async (change) => {
+		const s = await setup({});
+		scripted(s, [() => fauxAssistantMessage(FILLER)]);
+		const harness = await Harness.open(new MemoryStorage(), { models: s.routed, registry: s.registry }, ctx);
+		harness.resume();
+		try {
+			const root = await harness.root(ctx, { agent: { model: s.narrow.selection } });
+			for (const label of ["one", "two", "three"]) await send(root, label + FILLER);
+			await settle();
+			expect(s.narrow.inspect(root.id).note).toMatch(/^ready/);
+			if (change === "model switch") {
+				await root.configure({ model: { provider: "p", modelId: "m1" } }, ctx);
+			} else {
+				const entry = { kind: "app.reset", head: "self" as const, model: [{ role: "user" as const, content: "fresh context", timestamp: 10 }] };
+				await (await root.submit({ type: "write", entry }, ctx)).wait(ctx);
+			}
+			await send(root, "continue with the replacement");
+			const usage = (await harness.snapshot(UsageDoc, root.id, ctx))?.sidecars;
+			expect(usage?.["baton:p/m1"]?.totalTokens).toBeGreaterThan(0);
+			await send(root, "next turn");
+			expect((await harness.snapshot(UsageDoc, root.id, ctx))?.sidecars).toEqual(usage);
+			expect((await history(root)).filter((e) => ResetEntry.is(e))).toHaveLength(0);
+			expect(s.helperCalls.n).toBe(1);
+		} finally {
+			await harness.close(ctx);
+			s.narrow.close();
+		}
+	});
+
+	it.each([1, 2])("spills before commit, stages for %i requests, and recalls exact lines", async (sliceTtlTurns) => {
 		const bigFile = Array.from({ length: 400 }, (_, i) => (i % 80 === 0 ? `export function fn${i}() {` : `  return ${i}; // ${"y".repeat(40)}`)).join("\n");
 		const ref = sha256Hex(bigFile).slice(0, 12);
 		const read = defineTool({
@@ -167,7 +317,7 @@ describe("pi-narrow on pi-durable", () => {
 			parameters: obj({ path: str() }),
 			execute: async () => ({ output: [{ type: "text", text: bigFile }] }),
 		});
-		const s = await setup({}, [read]);
+		const s = await setup({ sliceTtlTurns }, [read]);
 		scripted(s, [
 			() => fauxAssistantMessage([fauxToolCall("read", { path: "src/big.ts" })], { stopReason: "toolUse" }),
 			() => fauxAssistantMessage([fauxToolCall("recall", { ref, startLine: 81, endLine: 82 })], { stopReason: "toolUse" }),
@@ -189,6 +339,10 @@ describe("pi-narrow on pi-durable", () => {
 		// the continuation request carried the full text as an ephemeral tail, never in history
 		expect(text(s.wires[1]!.messages.at(-1))).toContain("narrow_working_slice");
 		expect(text(s.wires[1]!.messages.at(-1))).toContain("return 399;");
+		expect(text(s.wires[2]!.messages.at(-1)).includes("narrow_working_slice")).toBe(sliceTtlTurns === 2);
+		await send(root, "after expiry");
+		expect(s.narrow.inspect(root.id).stagedSlices).toBe(0);
+		expect(text(s.wires[3]!.messages.at(-1))).toBe("after expiry");
 
 		// recall returns exactly the requested range from the store
 		const recalled = text(results[1]?.model?.[0]);

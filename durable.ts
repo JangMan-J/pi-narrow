@@ -19,11 +19,12 @@
  */
 import type { Context } from "@earendil-works/chord/context";
 import { copyJson, type JsonRepresentation, type JsonValue } from "@earendil-works/chord/json";
-import type { Api, Message, Model, UserMessage, Usage } from "@earendil-works/pi-ai";
+import type { Api, Message, Model, UserMessage } from "@earendil-works/pi-ai";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
 import {
-	type BeforeAgentStartReset,
+	AgentDoc,
+	type BeforeAgentStartResult,
 	type ContextView,
 	defineExtension,
 	defineTask,
@@ -32,6 +33,7 @@ import {
 	type HookApi,
 	hook,
 	hookTask,
+	type ModelRef,
 	type NextTaskState,
 	ToolTask,
 } from "@earendil-works/pi-durable";
@@ -86,7 +88,8 @@ interface ConvState {
 	hydrated: boolean;
 	ledger: MechanicalLedger;
 	stage: EphemeralSliceStage;
-	staged?: { firstKeptId: string | null; proseDigest: string; keptTokens: number; preparedThroughId?: string; provider: string; modelId: string; usage: Usage };
+	staged?: { firstKeptId: string | null; proseDigest: string; preparedThroughId?: string };
+	pendingUsage?: BeforeAgentStartResult["sidecarUsage"];
 	job?: AbortController;
 	/** Last provider-reported prompt size of a response from this conversation. */
 	lastUsageTokens?: number;
@@ -220,17 +223,40 @@ export function narrowDurable(options: NarrowDurableOptions) {
 
 	const hydrate = async (c: ConvState, api: HookApi, ctx: Context) => {
 		if (c.hydrated) return;
-		c.hydrated = true;
 		const baton = await api.snapshot(BatonStateDoc, api.conversationId, ctx);
+		if (c.hydrated) return;
 		if (baton?.data) c.ledger = baton.data as unknown as MechanicalLedger;
 		if (baton) c.ledger = { ...c.ledger, epoch: baton.epoch };
+		c.hydrated = true;
 	};
 
+	const selectedState = async (api: HookApi, ctx: Context, model: ModelRef | undefined) => {
+		const id = String(api.conversationId);
+		if (config.enabled && model?.provider === NARROW_PROVIDER && model.modelId === NARROW_MODEL_ID) {
+			const c = conv(id);
+			await hydrate(c, api, ctx);
+			return c;
+		}
+		// A switch releases work prepared against the previous selection, including pending exact read text.
+		const c = states.get(id);
+		if (c) {
+			c.job?.abort();
+			c.job = undefined;
+			c.staged = undefined;
+			c.stage.clear();
+			c.lastUsageTokens = undefined;
+			c.awaitingFirstResponse = false;
+			c.note = "inactive";
+		}
+		return undefined;
+	};
+
+	// Tool and response hooks see the physical output. AgentDoc carries the selected virtual model across restarts.
+	const currentState = async (api: HookApi, ctx: Context) =>
+		selectedState(api, ctx, config.enabled ? (await api.snapshot(AgentDoc, api.conversationId, ctx))?.model : undefined);
+
 	/** Background prose digest. Fire-and-forget: the run is never held for it. */
-	const startBaton = (c: ConvState, api: HookApi, turns: RawTurn[], tokens: number, keepRecentTokens: number) => {
-		if (c.job || c.staged) return;
-		const cut = selectCut(turns, config.keepTail, keepRecentTokens);
-		if (cut.aged.length === 0) return;
+	const startBaton = (c: ConvState, api: HookApi, turns: RawTurn[], tokens: number, cut: ReturnType<typeof selectCut>) => {
 		const abort = new AbortController();
 		c.job = abort;
 		c.note = "preparing";
@@ -275,12 +301,9 @@ export function narrowDurable(options: NarrowDurableOptions) {
 			c.staged = {
 				firstKeptId: cut.firstKeptId,
 				proseDigest: res.proseDigest,
-				keptTokens: cut.keptTokens,
 				...(preparedThroughId ? { preparedThroughId } : {}),
-				provider: res.model.provider,
-				modelId: res.model.id,
-				usage: res.usage,
 			};
+			c.pendingUsage = [{ kind: "baton", provider: res.model.provider, modelId: res.model.id, usage: res.usage }];
 			c.note = `ready (${res.durationMs}ms, ${res.model.id}, prepared at ${tokens})`;
 		})()
 			.catch((err) => {
@@ -292,7 +315,7 @@ export function narrowDurable(options: NarrowDurableOptions) {
 	};
 
 	/** Predicted prompt size of the first request after keeping from `keepFrom`: same model, one tokenizer. */
-	const projectPostSwap = (view: ContextView, tokens: number, keepFrom: string | null, summary: string, anchor: Message): number => {
+	const projectPostSwap = (view: ContextView, tokens: number, keepFrom: string | null, summaryTokens: number, anchor: Message) => {
 		const lastUserIdx = view.entries.findLastIndex((e, i) => !(view.head !== undefined && i === 0) && (view.contributions[i] ?? []).some((m) => m.role === "user"));
 		const keptAt = keepFrom === null ? lastUserIdx : view.entries.findIndex((e) => String(e.id) === keepFrom);
 		const boundary = keptAt < 0 ? view.entries.length : keptAt;
@@ -301,6 +324,7 @@ export function narrowDurable(options: NarrowDurableOptions) {
 		let estimatedPrompt = 0;
 		let estimatedDropped = 0;
 		let estimatedTrailing = 0;
+		let allTrailing = 0;
 		view.contributions.forEach((msgs, i) => {
 			for (const m of msgs) {
 				const t = estimateMessageTokens(m);
@@ -308,20 +332,26 @@ export function narrowDurable(options: NarrowDurableOptions) {
 				if (i < split) {
 					estimatedPrompt += t;
 					if (dropped) estimatedDropped += t;
-				} else if (!dropped) {
-					estimatedTrailing += t;
+				} else {
+					allTrailing += t;
+					if (!dropped) estimatedTrailing += t;
 				}
 			}
 		});
 		// anchorUser0 is re-emitted at the head of the reset, so it is dropped from the history but still in context.
-		return projectSwapTokens({
+		const estimated = projectSwapTokens({
 			reportedTokens: tokens,
 			estimatedPrompt,
 			estimatedDropped,
 			estimatedTrailing,
-			summaryTokens: estimateTextTokens(summary),
+			summaryTokens,
 			estimatedAdded: estimateMessageTokens(anchor),
 		});
+		// Compare the same incoming request with and without the cut, including any user input since the usage report.
+		const unswapped = projectSwapTokens({
+			reportedTokens: tokens, estimatedPrompt, estimatedDropped: 0, estimatedTrailing: allTrailing, summaryTokens: 0,
+		});
+		return { estimated, reclaimed: unswapped - estimated };
 	};
 
 	const extension = defineExtension({
@@ -330,9 +360,9 @@ export function narrowDurable(options: NarrowDurableOptions) {
 		tasks: [BatonWriteTask],
 		hooks: [
 			hook(ToolTask, {
-				afterTool: async (call, result, api) => {
-					if (!config.enabled) return undefined;
-					const c = conv(String(api.conversationId));
+				afterTool: async (call, result, api, ctx) => {
+					const c = await currentState(api, ctx);
+					if (!c) return undefined;
 					const args = (call.arguments ?? {}) as Record<string, unknown>;
 					const raw = blockText(result.output);
 					const path = typeof args.path === "string" ? args.path : undefined;
@@ -364,20 +394,22 @@ export function narrowDurable(options: NarrowDurableOptions) {
 				},
 			}),
 			hook(GenerationTask, {
-				beforeRequest: async ({ messages }, api) => {
-					const c = conv(String(api.conversationId));
+				beforeRequest: async ({ messages }, api, ctx) => {
+					const c = await currentState(api, ctx);
+					if (!c) return undefined;
 					const tail = config.stageReadSlices ? c.stage.render() : undefined;
 					return tail ? attachVirtualRequestScope({ messages }, { state: { narrowTail: tail } }) : undefined;
 				},
 
-				afterResponse: async (message, api) => {
+				afterResponse: async (message, api, ctx) => {
 					if (message.provider === NARROW_PROVIDER || message.stopReason === "error" || message.stopReason === "aborted") return;
-					const c = conv(String(api.conversationId));
+					const c = await currentState(api, ctx);
+					if (!c) return;
+					c.stage.advanceTurn();
+					c.ledger = { ...c.ledger, turnCount: c.ledger.turnCount + 1 };
 					const tokens = promptTokensOf(message.usage);
 					if (tokens <= 0) return;
 					c.lastUsageTokens = tokens;
-					c.stage.advanceTurn();
-					c.ledger = { ...c.ledger, turnCount: c.ledger.turnCount + 1 };
 					// First response after a swap: its reported prompt size is the real post-swap context use.
 					if (c.awaitingFirstResponse) {
 						c.awaitingFirstResponse = false;
@@ -385,17 +417,26 @@ export function narrowDurable(options: NarrowDurableOptions) {
 					}
 				},
 
-				beforeAgentStart: async (event, api, ctx): Promise<{ reset: BeforeAgentStartReset; tasks: ReturnType<typeof hookTask>[]; sidecarUsage?: { kind: string; provider: string; modelId: string; usage: Usage }[] } | undefined> => {
-					if (!config.enabled) return undefined;
-					const c = conv(String(api.conversationId));
-					await hydrate(c, api, ctx);
-					if (c.awaitingFirstResponse) return undefined;
+				beforeAgentStart: async (event, api, ctx): Promise<BeforeAgentStartResult | undefined> => {
+					const c = await selectedState(api, ctx, event.agent.model);
 					const view = event.view;
-					const tokens = c.lastUsageTokens ?? lastReportedTokens(view.messages);
-					if (!tokens) return undefined;
-
+					const tokens = c && !c.awaitingFirstResponse ? c.lastUsageTokens ?? lastReportedTokens(view.messages) : undefined;
 					const { softCeilingTokens, hardCeilingTokens, keepRecentTokens } = bounds();
+					// A cancelled read can be retried with the same prepared cut and helper usage.
+					const baton = tokens && tokens >= softCeilingTokens ? await api.snapshot(BatonStateDoc, api.conversationId, ctx) : undefined;
+					// A completed helper is billable even if a model switch or an external context reset retires its cut.
+					const prior = states.get(String(api.conversationId));
+					const receipt = prior?.pendingUsage ? { sidecarUsage: prior.pendingUsage } : undefined;
+					if (prior) prior.pendingUsage = undefined;
+					if (!c || c.awaitingFirstResponse) return receipt;
+					const staged = c.staged;
+					c.staged = undefined;
+					if (!tokens || tokens < softCeilingTokens) return receipt;
+
+					const anchor = (baton?.anchorUser0 as unknown as UserMessage | undefined) ?? view.messages.find((m) => m.role === "user");
+					if (!anchor) return receipt;
 					const turns = viewTurns(view);
+					const epoch = c.ledger.epoch + 1;
 
 					const keptTokensFrom = (keepFrom: string | null) => {
 						if (keepFrom === null) return 0;
@@ -403,65 +444,65 @@ export function narrowDurable(options: NarrowDurableOptions) {
 						return at < 0 ? 0 : turns.slice(at).reduce((n, t) => n + t.estimatedTokens, 0);
 					};
 
-					const swap = async (opts: { keepFrom: string | null; proseDigest: string; fallback: boolean; sidecar?: Usage; provider?: string; modelId?: string }) => {
-						const epoch = c.ledger.epoch + 1;
-						const baton = await api.snapshot(BatonStateDoc, api.conversationId, ctx);
-						const anchor =
-							(baton?.anchorUser0 as unknown as UserMessage | undefined) ?? (view.messages.find((m) => m.role === "user") as UserMessage | undefined);
-						if (!anchor) return undefined;
-						const summary = renderBatonSummary({
-							ledger: c.ledger,
-							proseDigest: opts.proseDigest,
-							epoch,
-							tokensBefore: tokens,
-							keptTokens: keptTokensFrom(opts.keepFrom),
-							fallback: opts.fallback,
-						});
-						const keepEntry = opts.keepFrom === null ? undefined : view.entries.find((e) => String(e.id) === opts.keepFrom);
+					const summaryFor = (keepFrom: string | null, proseDigest: string, fallback: boolean) =>
+						renderBatonSummary({ ledger: c.ledger, proseDigest, epoch, tokensBefore: tokens, keptTokens: keptTokensFrom(keepFrom), fallback });
+
+					const usefulCut = (keepFrom: string | null, summaryTokens: number) => {
+						const projection = projectPostSwap(view, tokens, keepFrom, summaryTokens, anchor);
+						// If the retained prefix already fills the window, batch cuts by the configured window margins.
+						const minReclaim = Math.min(keepRecentTokens, hardCeilingTokens - softCeilingTokens);
+						if (projection.reclaimed > 0 && (projection.estimated < softCeilingTokens || projection.reclaimed >= minReclaim)) return projection;
+						c.note = `holding window (${Math.max(0, projection.reclaimed)} estimated tokens reclaimable)`;
+						return undefined;
+					};
+
+					const swap = (keepFrom: string | null, proseDigest: string, fallback: boolean): BeforeAgentStartResult | undefined => {
+						const summary = summaryFor(keepFrom, proseDigest, fallback);
+						const projection = usefulCut(keepFrom, estimateTextTokens(summary));
+						if (!projection) return undefined;
+						const keepEntry = keepFrom === null ? undefined : view.entries.find((e) => String(e.id) === keepFrom);
 						const handoff: UserMessage = { role: "user", content: summary, timestamp: api.now() };
 						c.job?.abort();
 						c.job = undefined;
-						c.ledger = { ...c.ledger, epoch, lastProseDigest: opts.proseDigest };
-						c.probe = { epoch, estimated: projectPostSwap(view, tokens, opts.keepFrom, summary, anchor) };
+						c.ledger = { ...c.ledger, epoch, lastProseDigest: proseDigest };
+						c.probe = { epoch, estimated: projection.estimated };
 						c.awaitingFirstResponse = true;
 						c.lastUsageTokens = undefined;
-						c.staged = undefined;
-						c.note = opts.fallback ? `burst fallback epoch ${epoch}` : `swapped epoch ${epoch}`;
+						c.note = fallback ? `burst fallback epoch ${epoch}` : `swapped epoch ${epoch}`;
 						return {
 							reset: {
-								// Omitted head: durable keeps the run's opening input; set head to keep a verbatim tail.
+								// Without a head, durable keeps the run's opening input.
 								...(keepEntry ? { head: keepEntry.id } : {}),
 								model: [anchor, handoff],
 								data: { narrow: true, epoch },
 							},
 							tasks: [hookTask(BatonWriteTask, { epoch, anchor: toJson(anchor), summary, ledger: toJson(c.ledger) })],
-							...(opts.sidecar && opts.provider && opts.modelId
-								? { sidecarUsage: [{ kind: "baton", provider: opts.provider, modelId: opts.modelId, usage: opts.sidecar }] }
-								: {}),
+							...receipt,
 						};
 					};
 
-					const staged = c.staged;
-					if (staged && tokens >= softCeilingTokens && (staged.firstKeptId === null || turns.some((t) => t.id === staged.firstKeptId))) {
-						// A run start is never mid-run; the new input is already placed after the prepared range.
+					if (staged && (staged.firstKeptId === null || turns.some((t) => t.id === staged.firstKeptId))) {
 						const keepFrom = chooseKeepFrom({
 							stagedFirstKeptId: staged.firstKeptId,
-							...(staged.preparedThroughId ? { preparedThroughId: staged.preparedThroughId } : {}),
+							preparedThroughId: staged.preparedThroughId,
 							turns,
 							midRun: false,
 						});
-						return swap({ keepFrom, proseDigest: staged.proseDigest, fallback: false, sidecar: staged.usage, provider: staged.provider, modelId: staged.modelId });
+						const result = swap(keepFrom, staged.proseDigest, false);
+						if (result) return result;
 					}
 
+					const cut = selectCut(turns, config.keepTail, keepRecentTokens);
 					if (tokens >= hardCeilingTokens) {
-						const cut = selectCut(turns, config.keepTail, keepRecentTokens);
-						const keepFrom = chooseKeepFrom({ stagedFirstKeptId: cut.firstKeptId, turns, midRun: false });
 						const users = turns.filter((t) => t.role === "user").map((t) => t.text);
-						return swap({ keepFrom, proseDigest: fallbackProse(c.ledger, users), fallback: true });
+						const result = swap(cut.firstKeptId, fallbackProse(c.ledger, users), true);
+						if (result) return result;
+					} else if (!c.job && cut.aged.length > 0) {
+						// Reserve the helper's maximum output and the mechanical handoff before spending a call.
+						const summaryBudget = estimateTextTokens(summaryFor(cut.firstKeptId, "", false)) + config.batonMaxTokens;
+						if (usefulCut(cut.firstKeptId, summaryBudget)) startBaton(c, api, turns, tokens, cut);
 					}
-
-					if (tokens >= softCeilingTokens) startBaton(c, api, turns, tokens, keepRecentTokens);
-					return undefined;
+					return receipt;
 				},
 			}),
 		],

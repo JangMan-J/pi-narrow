@@ -3,8 +3,8 @@
 A zero-delay sliding context window for the JangMan-J/pi fork. Private: it depends on the fork's virtual-model
 substrate (`feat/virtual-models`) and is not meant for stock pi.
 
-Context stays inside a narrow band (default: prepare at 136k, swap back down to ~30k of recent tail) without a
-blocking compaction, on the **same physical model**, so the provider cache stays valid between swaps.
+By default the extension starts considering a summary at 136k tokens and aims to keep about 30k tokens of recent history.
+It routes ordinary turns to the same physical model with a stable prompt prefix that the provider can cache.
 
 ## What it does
 
@@ -17,8 +17,9 @@ blocking compaction, on the **same physical model**, so the provider cache stays
 3. **Baton.** At the soft ceiling a background helper (default `meta/muse-ember-1.0`) digests the aged **prose only**:
    user intent, corrections, trade-offs. File paths, SHAs, refs and Dealer status are never summarised; code renders
    them in a *mechanical ledger* instead, so they cannot drift.
-4. **Swap.** The next boundary swaps `[ledger + digest]` (plus a verbatim tail) in as one entry. Above the hard ceiling
-   a zero-LLM fallback swaps immediately. The tail covers exactly what the digest does not: nothing is lost in the gap.
+4. **Swap.** At a turn boundary, Narrow can replace older history with `[ledger + digest]` and retain a verbatim
+   tail. At the hard ceiling it can use a fallback summary without a helper call. It keeps the current prefix when
+   the replacement would consume at least as much space. The tail includes turns that arrived during preparation.
 5. **Measure.** The first response after a swap reports the real prompt size. `status` shows predicted vs actual.
 
 ## Two entries, one engine (`src/engine/`)
@@ -28,8 +29,18 @@ blocking compaction, on the **same physical model**, so the provider cache stays
 | `index.ts` | stock-style pi extension, `/narrow` | `turn_end` (compaction entry) | none: the summary replaces `messages[0]` |
 | `durable.ts` | `pi-durable` extension | run start (`beforeAgentStart` reset) | `BatonStateDoc.anchorUser0`, so the first-user billing hash never changes |
 
-On Anthropic OAuth the stock entry changes `messages[0]` at each swap, which busts the cached system prompt once per
-swap. Use the durable entry there.
+### What remains cacheable
+
+Loading the extension into an existing session adds `recall` to the default tools and updates the system prompt.
+After loading, toggling `/narrow on` or `off` preserves both. On the Fireworks Anthropic Messages route, the first
+request after a spilled read places the temporary file text after the breakpoint on the tool result. Expiring
+that text preserves the earlier prefix.
+
+A stock swap puts the summary at the start of the conversation. On routes that derive system text from the
+opening message, that change can also invalidate the system prefix. A durable swap retains the original first
+user message and places the summary after it. The provider can reuse the matching prefix up to the first change.
+Later turns can build on the new prefix. The swap-size estimate counts total input tokens. Provider cache-read
+usage measures an actual hit. [Cache verification report](CACHE-REPORT.md)
 
 ### Stock pi
 
@@ -55,9 +66,10 @@ narrow.inspect(root.id);        // epoch, helper note, last swap probe, ledger
 narrow.sealDealer(root.id, id); // Jing: drop a Dealer's slot when its Receipt seals
 ```
 
-Durable decides at run starts, not mid-run. The helper starts on the first run start at or above the soft ceiling and
-the swap lands at a later one. durable's own `CompactionTask` stays enabled for a single run that outgrows the hard
-ceiling.
+Durable decides at run starts. Once enough older history can be reclaimed at the soft ceiling, it starts the helper
+and applies the swap at a later run start. A large opening message can itself exceed the hard ceiling. Durable
+keeps that message verbatim and waits for later history to accumulate before cutting again. The host's
+`CompactionTask` also handles a single run that outgrows its window.
 
 ## Config
 

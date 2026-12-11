@@ -9,7 +9,8 @@
     "index.ts",
     "durable.ts",
     "src",
-    "README.md"
+    "README.md",
+    "CACHE-REPORT.md"
   ],
   "exports": {
     ".": "./index.ts",

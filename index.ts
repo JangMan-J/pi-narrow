@@ -5,8 +5,8 @@
  *  - big tool outputs are spilled to SQLite before they enter history (short mechanical preview + ref:<hash>),
  *  - un-edited read text rides one or two turns on ModelRoute.ephemeralTail, never in history,
  *  - at the soft ceiling a background helper (default meta/muse-ember-1.0) digests the aged PROSE only,
- *  - the next turn boundary swaps in [mechanical ledger + prose digest (+ recent tail)] as a compaction entry,
- *    so pi's blocking compaction never fires. A zero-LLM fallback swap covers bursts past the hard ceiling.
+ *  - a turn boundary swaps in a mechanical ledger, prose digest and recent tail when that reduces the projected
+ *    prompt size. A deterministic fallback can reclaim space past the hard ceiling without a helper call.
  *
  * All knobs live in ~/.pi/agent/narrow.json and /narrow.
  */
@@ -14,7 +14,7 @@ import { existsSync, readFileSync } from "node:fs";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
-import { estimateTokens } from "@earendil-works/pi-coding-agent";
+import { convertToLlm, estimateTokens } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
 	openWindowInspector,
@@ -238,6 +238,12 @@ export default function piNarrow(pi: ExtensionAPI) {
 		stage.clear();
 	});
 
+	// Consume the slice on a successful reply, before its tools can stage new reads.
+	pi.on("message_end", (event, ctx) => {
+		if (!config.enabled || !isNarrowSelected(ctx) || event.message.role !== "assistant") return;
+		if (event.message.stopReason !== "error" && event.message.stopReason !== "aborted") stage.advanceTurn();
+	});
+
 	// ── spill + stage + ledger (tool_result runs before the result enters history) ──
 	pi.on("tool_result", async (event, ctx) => {
 		const name = event.toolName;
@@ -306,7 +312,7 @@ export default function piNarrow(pi: ExtensionAPI) {
 		const { softCeilingTokens, keepRecentTokens } = bounds(ctx);
 		void softCeilingTokens;
 		const cut = selectCut(turns, config.keepTail, keepRecentTokens);
-		if (cut.aged.length === 0) return;
+		if (!cut.aged.some((turn) => turn.role !== "other")) return;
 		const resolution = resolveBatonModel(config.batonModel, config.batonThinkingLevel, resolveTarget(ctx), {
 			find: (p, id) => ctx.modelRegistry.find(p, id) as Model<Api> | undefined,
 			getAvailable: () => ctx.modelRegistry.getAvailable() as Model<Api>[],
@@ -331,7 +337,13 @@ export default function piNarrow(pi: ExtensionAPI) {
 		})
 			.then((res) => {
 				if (abort.signal.aborted) return;
-				pi.appendUsage("baton", res.model.provider, res.model.id, res.usage, `prose digest ${res.durationMs}ms`);
+				pi.appendUsage({
+					kind: "baton",
+					provider: res.model.provider,
+					model: res.model.id,
+					usage: res.usage,
+					note: `prose digest ${res.durationMs}ms`,
+				});
 				staged = {
 					firstKeptId: cut.firstKeptId,
 					proseDigest: res.proseDigest,
@@ -351,9 +363,8 @@ export default function piNarrow(pi: ExtensionAPI) {
 	};
 
 	pi.on("turn_end", async (event, ctx) => {
-		stage.advanceTurn();
-		ledger = { ...ledger, turnCount: ledger.turnCount + 1 };
 		if (!isNarrowSelected(ctx) || !config.enabled) return undefined;
+		ledger = { ...ledger, turnCount: ledger.turnCount + 1 };
 
 		const msg = event.message as unknown as {
 			role: string;
@@ -369,13 +380,14 @@ export default function piNarrow(pi: ExtensionAPI) {
 		}
 
 		const { softCeilingTokens, hardCeilingTokens, keepRecentTokens } = bounds(ctx);
+		if (tokens < softCeilingTokens) return undefined;
 		const pes = event.context.contextEntries;
 		const entries = pes.map((e) => e.sourceEntry).filter((e) => e.type !== "compaction");
 		const turns = entries.map(entryToTurn).filter((t): t is RawTurn => t !== undefined);
 		const midRun = msg.stopReason === "toolUse";
 
-		/** Predicted prompt size of the first request after keeping from `keepFrom`, same model, one tokenizer. */
-		const projectPostSwap = (keepFrom: string | null, summary: string): number => {
+		/** Compare the same next request with and without replacing its old messages. */
+		const projectPostSwap = (keepFrom: string | null, summary: string): number | undefined => {
 			const keptAt = keepFrom === null ? pes.length : pes.findIndex((pe) => pe.sourceEntry.id === keepFrom);
 			const boundary = keptAt < 0 ? pes.length : keptAt;
 			const trailingFrom = pes.findIndex((pe) => pe.sourceEntry.id === event.messageEntryId);
@@ -383,25 +395,28 @@ export default function piNarrow(pi: ExtensionAPI) {
 			let estimatedPrompt = 0;
 			let estimatedDropped = 0;
 			let estimatedTrailing = 0;
+			let allTrailing = 0;
+			let dropsConversation = false;
 			pes.forEach((pe, i) => {
-				for (const m of pe.messages) {
+				for (const m of convertToLlm(pe.messages)) {
 					const t = estimateTokens(m);
 					const dropped = i < boundary && m.role !== "system";
+					if (dropped && pe.sourceEntry.type !== "compaction") dropsConversation = true;
 					if (i < split) {
 						estimatedPrompt += t;
 						if (dropped) estimatedDropped += t;
-					} else if (!dropped) {
-						estimatedTrailing += t;
+					} else {
+						allTrailing += t;
+						if (!dropped) estimatedTrailing += t;
 					}
 				}
 			});
-			return projectSwapTokens({
-				reportedTokens: tokens,
-				estimatedPrompt,
-				estimatedDropped,
-				estimatedTrailing,
-				summaryTokens: estimateTextTokens(summary),
-			});
+			if (!dropsConversation) return undefined;
+			const [wrapped] = convertToLlm([{ role: "compactionSummary", summary, tokensBefore: tokens, timestamp: event.message.timestamp }]);
+			const base = { reportedTokens: tokens, estimatedPrompt };
+			const projected = projectSwapTokens({ ...base, estimatedDropped, estimatedTrailing, summaryTokens: estimateTokens(wrapped) });
+			const unmodified = projectSwapTokens({ ...base, estimatedDropped: 0, estimatedTrailing: allTrailing, summaryTokens: 0 });
+			return projected < unmodified ? projected : undefined;
 		};
 
 		const keptTokensFrom = (keepFrom: string | null): number => {
@@ -410,53 +425,43 @@ export default function piNarrow(pi: ExtensionAPI) {
 			return at < 0 ? 0 : turns.slice(at).reduce((n, t) => n + t.estimatedTokens, 0);
 		};
 
-		const swap = (summary: string, keepFrom: string | null, epoch: number) => {
+		const trySwap = (keepFrom: string | null, proseDigest: string, fallback: boolean) => {
+			const epoch = ledger.epoch + 1;
+			const summary = renderBatonSummary({ ledger, proseDigest, epoch, tokensBefore: tokens, keptTokens: keptTokensFrom(keepFrom), fallback });
+			const estimated = projectPostSwap(keepFrom, summary);
+			if (estimated === undefined) return undefined;
 			abortJob();
 			staged = undefined;
-			ledger = { ...ledger, epoch };
-			swapProbe = { epoch, estimated: projectPostSwap(keepFrom, summary) };
+			ledger = { ...ledger, epoch, ...(!fallback ? { lastProseDigest: proseDigest } : {}) };
+			lastBatonNote = fallback ? `burst fallback epoch ${epoch}` : `swapped epoch ${epoch}`;
+			swapProbe = { epoch, estimated };
 			persistLedger();
 			return { entries: [{ type: "compaction" as const, summary, firstKeptEntryId: keepFrom, details: { narrow: true, epoch } }] };
 		};
 
-		if (staged && tokens >= softCeilingTokens && (staged.firstKeptId === null || turns.some((t) => t.id === staged!.firstKeptId))) {
-			const epoch = ledger.epoch + 1;
+		const cut = selectCut(turns, config.keepTail, keepRecentTokens);
+		const currentKeep = chooseKeepFrom({ stagedFirstKeptId: cut.firstKeptId, turns, midRun });
+		const stagedCut = staged?.firstKeptId;
+		if (stagedCut && !turns.some((t) => t.id === stagedCut)) staged = undefined;
+		if (staged) {
 			const keepFrom = chooseKeepFrom({
 				stagedFirstKeptId: staged.firstKeptId,
 				...(staged.preparedThroughId ? { preparedThroughId: staged.preparedThroughId } : {}),
 				turns,
 				midRun,
 			});
-			const summary = renderBatonSummary({
-				ledger,
-				proseDigest: staged.proseDigest,
-				epoch,
-				tokensBefore: tokens,
-				keptTokens: keptTokensFrom(keepFrom),
-			});
-			ledger = { ...ledger, lastProseDigest: staged.proseDigest };
-			lastBatonNote = `swapped epoch ${epoch}`;
-			return swap(summary, keepFrom, epoch);
+			const swap = trySwap(keepFrom, staged.proseDigest, false);
+			if (swap) return swap;
+			// Once more history can age out, prepare a digest that covers the larger prefix.
+			if (keepFrom !== currentKeep) staged = undefined;
 		}
 
 		if (tokens >= hardCeilingTokens) {
-			const cut = selectCut(turns, config.keepTail, keepRecentTokens);
-			const keepFrom = chooseKeepFrom({ stagedFirstKeptId: cut.firstKeptId, turns, midRun });
 			const users = turns.filter((t) => t.role === "user").map((t) => t.text);
-			const epoch = ledger.epoch + 1;
-			const summary = renderBatonSummary({
-				ledger,
-				proseDigest: fallbackProse(ledger, users),
-				epoch,
-				tokensBefore: tokens,
-				keptTokens: keptTokensFrom(keepFrom),
-				fallback: true,
-			});
-			lastBatonNote = `burst fallback epoch ${epoch}`;
-			return swap(summary, keepFrom, epoch);
+			return trySwap(currentKeep, fallbackProse(ledger, users), true);
 		}
 
-		if (tokens >= softCeilingTokens) startBaton(ctx, turns, tokens);
+		startBaton(ctx, turns, tokens);
 		return undefined;
 	});
 
@@ -504,6 +509,7 @@ export default function piNarrow(pi: ExtensionAPI) {
 	};
 
 	const disableNarrow = async (ctx: ExtensionContext): Promise<string> => {
+		persistLedger();
 		update({ enabled: false });
 		abortJob();
 		staged = undefined;
