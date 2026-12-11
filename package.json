@@ -4,18 +4,39 @@
   "description": "Virtualize any selected Pi model with a zero-delay <256k sliding window, Muse Ember prose baton, and SQLite-spilled tool artifacts",
   "license": "MIT",
   "author": "JangMan-J",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/JangMan-J/pi-narrow.git"
+  },
+  "homepage": "https://github.com/JangMan-J/pi-narrow#readme",
+  "bugs": {
+    "url": "https://github.com/JangMan-J/pi-narrow/issues"
+  },
+  "keywords": [
+    "pi-package"
+  ],
   "type": "module",
   "files": [
     "index.ts",
     "durable.ts",
     "src",
+    "dist",
     "README.md",
     "CACHE-REPORT.md"
   ],
   "exports": {
-    ".": "./index.ts",
-    "./durable": "./durable.ts",
-    "./engine": "./src/engine/index.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./durable": {
+      "types": "./dist/durable.d.ts",
+      "import": "./dist/durable.js"
+    },
+    "./engine": {
+      "types": "./dist/src/engine/index.d.ts",
+      "import": "./dist/src/engine/index.js"
+    }
   },
   "pi": {
     "extensions": [
@@ -25,22 +46,29 @@
   "scripts": {
     "test": "vitest run && vitest run -c vitest.durable.config.ts",
     "typecheck": "tsc --noEmit",
-    "check": "npm run typecheck && npm test"
+    "check": "npm run typecheck && npm test",
+    "build": "tsc --project tsconfig.build.json",
+    "prepack": "npm run build",
+    "smoke:pack": "node scripts/smoke-pack.mjs",
+    "bootstrap:npm": "bash scripts/npm-bootstrap.sh"
   },
   "engines": {
     "node": ">=22.19.0"
   },
   "peerDependencies": {
-    "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-durable": "*",
-    "@earendil-works/pi-schema": "*",
-    "@earendil-works/pi-tui": "*",
-    "@earendil-works/pi-virtual-models": "*",
-    "typebox": "*",
-    "@earendil-works/chord": "*"
+    "@earendil-works/pi-ai": ">=1.9.1",
+    "@earendil-works/pi-coding-agent": ">=1.9.1",
+    "@earendil-works/pi-durable": ">=1.9.1",
+    "@earendil-works/pi-schema": ">=1.9.1",
+    "@earendil-works/pi-tui": ">=1.9.1",
+    "@earendil-works/pi-virtual-models": ">=1.9.1",
+    "typebox": "^1.3.27",
+    "@earendil-works/chord": ">=1.9.1"
   },
   "peerDependenciesMeta": {
+    "@earendil-works/pi-ai": {
+      "optional": true
+    },
     "@earendil-works/pi-coding-agent": {
       "optional": true
     },
@@ -75,9 +103,12 @@
     "@earendil-works/pi-tui": "file:../pi/packages/tui",
     "@earendil-works/pi-virtual-models": "file:../pi/packages/virtual-models",
     "@types/node": "~22.19.0",
-    "typebox": "^1.0.0",
-    "typescript": "^6.0.2",
-    "vitest": "^4.1.4"
+    "typebox": "1.3.27",
+    "typescript": "7.0.2",
+    "vitest": "4.1.12"
   },
-  "private": true
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  }
 }

@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: Node ${{ matrix.node }} / Pi fork
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [floor, "lts/*", current]
+    env:
+      PI_FORK_DIR: ${{ github.workspace }}/pi
+      PI_OFFLINE: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: project
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: JangMan-J/pi
+          ref: c63297e480805f465781c7f11f39e1faeea3ed7f
+          path: pi
+          persist-credentials: false
+      - name: Read the supported Node floor
+        if: matrix.node == 'floor'
+        id: floor
+        working-directory: project
+        run: |
+          node -e '
+            const range = require("./package.json").engines.node;
+            const match = /^>=\s*(\d+\.\d+\.\d+)$/.exec(range);
+            if (!match) throw new Error(`Expected engines.node to be >=X.Y.Z, got ${range}`);
+            console.log("version=" + match[1]);
+          ' >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ steps.floor.outputs.version || matrix.node }}
+          package-manager-cache: false
+      - name: Build the pinned fork with its model catalog
+        working-directory: pi
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          revision="$(node -p 'require("./nix/model-catalog.json").revision')"
+          catalog="$RUNNER_TEMP/models.all.json"
+          curl --fail --show-error --silent --location --retry 3 \
+            "https://pi.dev/api/models/revisions/${revision}?types=chat,image,classifier" --output "$catalog"
+          printf '%s  %s\n' "${revision#sha256-}" "$catalog" | sha256sum --check
+          node packages/ai/scripts/hydrate-model-catalog.ts "$catalog"
+          npm run build:offline
+      - name: Typecheck and test pi-narrow
+        working-directory: project
+        run: |
+          ./scripts/link-fork.sh
+          npm run check
+      - name: Pack and smoke-test the release tarball
+        id: pack
+        working-directory: project
+        run: |
+          # Keep prepack build output out of the JSON written by npm 10 at the Node floor.
+          npm pack --pack-destination "$RUNNER_TEMP" --json --foreground-scripts=false > "$RUNNER_TEMP/pack.json"
+          filename="$(node -p 'require(process.argv[1])[0].filename' "$RUNNER_TEMP/pack.json")"
+          tarball="$RUNNER_TEMP/$filename"
+          npm run smoke:pack -- "$tarball"
+          echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
+      - name: Save the tested tarball
+        if: matrix.node == 'lts/*'
+        uses: actions/upload-artifact@v7
+        with:
+          name: npm-package
+          path: ${{ steps.pack.outputs.tarball }}
+          if-no-files-found: error

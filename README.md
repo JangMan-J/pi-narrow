@@ -1,7 +1,7 @@
 # pi-narrow
 
-A zero-delay sliding context window for the JangMan-J/pi fork. Private: it depends on the fork's virtual-model
-substrate (`feat/virtual-models`) and is not meant for stock pi.
+A sliding context window for the JangMan-J fork of Pi. It uses the fork’s virtual-model APIs.
+Release tests use Pi 1.9.1 at fork revision `c63297e48080` and Node 22.19.0 or later. [Pi fork](https://github.com/JangMan-J/pi)
 
 By default the extension starts considering a summary at 136k tokens and aims to keep about 30k tokens of recent history.
 It routes ordinary turns to the same physical model with a stable prompt prefix that the provider can cache.
@@ -45,9 +45,10 @@ build on the new prefix. The standalone summary helper requests no cache retenti
 The swap-size estimate counts total input tokens. On native Claude, `usage.cache_read_input_tokens` measures
 actual reuse. [Cache verification report](CACHE-REPORT.md#native-anthropic)
 
-### Stock pi
+### Pi CLI extension
 
-Load it with `-e ~/pi-narrow/index.ts` or list it under `extensions` in `settings.json`, then:
+Install the npm release in the fork with `pi install npm:@jangmanj/pi-narrow`. From a checkout, load it with
+`pi -e ./index.ts`. Use `/narrow on` in a Pi session to activate the window.
 
 ```
 /narrow on                 wrap the current model as narrow/active
@@ -60,7 +61,12 @@ Load it with `-e ~/pi-narrow/index.ts` or list it under `extensions` in `setting
 
 ### pi-durable
 
+The durable entry uses the host’s `@earendil-works/pi-virtual-models`, `pi-durable`, and Chord packages.
+Run it in an application that provides those packages from the same fork.
+
 ```ts
+import { narrowDurable } from "@jangmanj/pi-narrow/durable";
+
 const narrow = narrowDurable({ target, config: { softCeilingTokens: 136_000 } });
 const models = withVirtualModelRouting(baseModels, { models: [narrow.virtualModel] });
 registry.install(narrow.extension);
@@ -99,7 +105,15 @@ Needs the fork checked out next to this repo as `../pi` and set up with `.fork/i
 ./scripts/link-fork.sh
 npm run check     # tsc --noEmit, then both suites
 npm test          # engine + stock handler tests, then the pi-durable end-to-end suite (vitest.durable.config.ts)
+npm run smoke:pack # install the npm tarball and load its entries
 ```
+
+## Release
+
+For the first release, run `npm login`, then `npm run bootstrap:npm -- --dry-run` and `npm run bootstrap:npm`
+from a clean, pushed checkout with green CI. npm asks for approval to link the GitHub publisher. For later
+releases run `npm version patch` (or `minor` or `major`) and `git push --follow-tags`. GitHub Actions
+publishes the tarball tested by CI using npm trusted publishing.
 
 ## Not done
 
