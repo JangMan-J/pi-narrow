@@ -14,6 +14,16 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  release-tools:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "lts/*"
+          package-manager-cache: false
+      - run: node --test scripts/npm-*.test.mjs
+
   check:
     name: Node ${{ matrix.node }} / Pi fork
     runs-on: ubuntu-latest
@@ -83,3 +93,4 @@ jobs:
           name: npm-package
           path: ${{ steps.pack.outputs.tarball }}
           if-no-files-found: error
+          overwrite: true

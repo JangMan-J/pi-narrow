@@ -110,10 +110,26 @@ npm run smoke:pack # install the npm tarball and load its entries
 
 ## Release
 
-For the first release, run `npm login`, then `npm run bootstrap:npm -- --dry-run` and `npm run bootstrap:npm`
-from a clean, pushed checkout with green CI. npm asks for approval to link the GitHub publisher. For later
-releases run `npm version patch` (or `minor` or `major`) and `git push --follow-tags`. GitHub Actions
-publishes the tarball tested by CI using npm trusted publishing.
+For a new version, run `npm version patch` (or `minor` or `major`) and `git push --follow-tags`.
+GitHub Actions publishes the tarball tested by CI. Before it creates the GitHub release, it checks that npm reports the same SHA-512 checksum and GitHub provenance. A rerun can finish a release whose upload already succeeded.
+
+For the one-time publisher setup, start from a clean, pushed checkout with green CI. The preview works
+while signed out of npm. Run the bootstrap in an interactive terminal.
+
+```sh
+npm run bootstrap:npm -- --dry-run
+npm run bootstrap:npm -- --with-cleanup
+```
+
+The real run checks `npm whoami` and opens npm's web login if your session is missing or expired.
+Approve the GitHub publisher link when npm prompts. After a stable release is on npm, `--with-cleanup` uses
+the same login to reject the staged `0.0.0-bootstrap` and remove the `0.0.0-stage` placeholder. npm can ask
+for a separate approval for each pending action. To defer cleanup, run `npm run bootstrap:npm` and use
+`npm run bootstrap:npm -- --cleanup` later with your npm login.
+
+Setup continues as soon as npm accepts the private stage. Leave the throwaway pending so an interrupted run can
+reuse it. If you already approved the publisher link, resume with `npm run bootstrap:npm -- --from 3`.
+Add `--with-cleanup` to include cleanup.
 
 ## Not done
 

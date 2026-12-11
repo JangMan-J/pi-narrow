@@ -19,6 +19,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
 
   publish:
+    if: ${{ !github.event.repository.is_template }}
     needs: check
     runs-on: ubuntu-latest
     environment: npm
@@ -49,26 +50,31 @@ jobs:
         with:
           name: npm-package
           path: ${{ runner.temp }}/npm-package
-      - name: Is this version already on npm?
-        id: registry
+      - name: Compare the tested tarball with the npm registry
+        id: archive
         run: |
-          name="$(node -p 'require("./package.json").name')"
-          version="$(node -p 'require("./package.json").version')"
-          if npm view "${name}@${version}" version >/dev/null 2>&1; then
-            echo "published=true" >> "$GITHUB_OUTPUT"
-            echo "::notice::${name}@${version} is already on npm; skipping npm publish"
-          else
-            echo "published=false" >> "$GITHUB_OUTPUT"
-          fi
-      - if: steps.registry.outputs.published == 'false'
-        run: |
+          shopt -s nullglob
           files=("$RUNNER_TEMP"/npm-package/*.tgz)
-          [[ ${#files[@]} == 1 && -f "${files[0]}" ]]
-          npm publish "${files[0]}"
+          if [[ ${#files[@]} != 1 ]]; then
+            echo "::error::Expected one tested tarball, found ${#files[@]}"
+            exit 1
+          fi
+          published="$(node scripts/verify-npm-release.mjs "${files[0]}")"
+          if [[ "$published" == true ]]; then
+            echo "::notice::This version is already on npm with the tested SHA-512. Checking trusted publishing and provenance."
+          fi
+          echo "published=$published" >> "$GITHUB_OUTPUT"
+          echo "tarball=${files[0]}" >> "$GITHUB_OUTPUT"
+      - name: Publish the tested tarball
+        if: steps.archive.outputs.published == 'false'
         env:
-          # npm explains a failed trusted-publishing (OIDC) exchange only at verbose level;
-          # without it a failure shows up as a bare E404 on the upload.
+          TARBALL: ${{ steps.archive.outputs.tarball }}
           NPM_CONFIG_LOGLEVEL: verbose
+        run: npm publish "$TARBALL" --ignore-scripts --registry=https://registry.npmjs.org/
+      - name: Verify the tested tarball, trusted publisher, and provenance on npm
+        env:
+          TARBALL: ${{ steps.archive.outputs.tarball }}
+        run: node scripts/verify-npm-release.mjs "$TARBALL" --wait
       - name: Create the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
