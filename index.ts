@@ -333,7 +333,7 @@ export default function piNarrow(pi: ExtensionAPI) {
 			previousDigest: ledger.lastProseDigest,
 			prose,
 			signal: abort.signal,
-			complete: (model, context, options) => ctx.modelRegistry.completeSimple(model, context as never, options as never),
+			complete: (model, context, options) => ctx.modelRegistry.completeSimple(model, context, options),
 		})
 			.then((res) => {
 				if (abort.signal.aborted) return;

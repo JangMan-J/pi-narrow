@@ -27,20 +27,23 @@ It routes ordinary turns to the same physical model with a stable prompt prefix 
 | Entry | Host | Swap decided at | Anchor |
 |---|---|---|---|
 | `index.ts` | stock-style pi extension, `/narrow` | `turn_end` (compaction entry) | none: the summary replaces `messages[0]` |
-| `durable.ts` | `pi-durable` extension | run start (`beforeAgentStart` reset) | `BatonStateDoc.anchorUser0`, so the first-user billing hash never changes |
+| `durable.ts` | `pi-durable` extension | run start (`beforeAgentStart` reset) | `BatonStateDoc.anchorUser0` retains the original first user message verbatim |
 
 ### What remains cacheable
 
-Loading the extension into an existing session adds `recall` to the default tools and updates the system prompt.
-After loading, toggling `/narrow on` or `off` preserves both. On the Fireworks Anthropic Messages route, the first
-request after a spilled read places the temporary file text after the breakpoint on the tool result. Expiring
-that text preserves the earlier prefix.
+After loading, toggling `/narrow on` or `off` preserves the tools and system prompt. First loading Narrow in an
+existing session can change both. With native Sonnet 5.5, Pi added `recall` later in the conversation and kept
+the opening prefix. On native Claude and Fireworks, a staged read places temporary file text after the cache
+breakpoint. Expiring that text preserves the earlier prefix. Native Claude may need a full upload on a new thread.
 
 A stock swap puts the summary at the start of the conversation. On routes that derive system text from the
 opening message, that change can also invalidate the system prefix. A durable swap retains the original first
 user message and places the summary after it. The provider can reuse the matching prefix up to the first change.
-Later turns can build on the new prefix. The swap-size estimate counts total input tokens. Provider cache-read
-usage measures an actual hit. [Cache verification report](CACHE-REPORT.md)
+On native Claude, durable also marks the end of that opening message when a cache breakpoint is free. This
+keeps it within reach even after a long tail pushes it outside Claude’s 20-block lookback. Later turns can
+build on the new prefix. The standalone summary helper requests no cache retention.
+The swap-size estimate counts total input tokens. On native Claude, `usage.cache_read_input_tokens` measures
+actual reuse. [Cache verification report](CACHE-REPORT.md#native-anthropic)
 
 ### Stock pi
 
@@ -100,6 +103,6 @@ npm test          # engine + stock handler tests, then the pi-durable end-to-end
 
 ## Not done
 
-- Not exercised against a live model session yet; the suites use the faux provider.
+- Native Claude and Fireworks request bodies were checked locally. Hosted cache-hit rates remain unmeasured.
 - No `/narrow` dock panel and no TUI row to expand a spilled result.
 - The seam-fork (`createCacheGuardedFork`) review job is not part of this package.

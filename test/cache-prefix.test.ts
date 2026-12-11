@@ -12,6 +12,8 @@ import {
 	type FauxResponseFactory,
 	type Message,
 } from "@earendil-works/pi-ai";
+import { completeSimple } from "@earendil-works/pi-ai/compat";
+import { getBuiltinModel } from "@earendil-works/pi-ai/providers/all";
 import {
 	createAgentSession,
 	DefaultResourceLoader,
@@ -21,6 +23,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { expect, it, vi } from "vitest";
 import piNarrow from "../index.ts";
+import { buildBatonPrompts, runBatonSynthesis, type CompleteFn } from "../src/engine/index.ts";
 
 it("keeps the provider request prefix across /narrow on and off, including a spilled read", async ({ onTestFinished }) => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-narrow-prefix-"));
@@ -105,4 +108,37 @@ it("keeps the provider request prefix across /narrow on and off, including a spi
 	expect(preview).not.toContain(marker);
 	expect(disabled.messages.slice(0, durableHistory.length)).toEqual(durableHistory);
 	expect(disabled.messages[durableHistory.length]).toMatchObject({ role: "assistant" });
+});
+
+it("keeps native Anthropic caching on the conversation and off the standalone baton request", async () => {
+	const model = getBuiltinModel("anthropic", "claude-sonnet-4-6");
+	const bodies: string[] = [];
+	const capture: typeof fetch = async (input, init) => {
+		bodies.push(await new Request(input, init).text());
+		// A local rejection ends the request after the SDK has serialized it.
+		return Response.json(
+			{ type: "error", error: { type: "invalid_request_error", message: "Captured locally" } },
+			{ status: 400 },
+		);
+	};
+	const transport = { apiKey: "local-fixture", env: {}, fetch: capture };
+	const send: CompleteFn = (target, context, options) => completeSimple(target, context, { ...options, ...transport });
+	const message = { role: "user" as const, content: "Continue the conversation", timestamp: 1 };
+	await completeSimple(model, { systemPrompt: "Ordinary instructions", messages: [message] }, transport);
+
+	const prose = "The user wants to keep the existing layout.";
+	await expect(runBatonSynthesis({ model, thinkingLevel: "off", maxTokens: 1200, prose, complete: send }))
+		.rejects.toThrow("Captured locally");
+
+	expect(bodies).toHaveLength(2);
+	const breakpoint = { type: "ephemeral" };
+	expect(JSON.parse(bodies[0])).toMatchObject({
+		system: [{ text: "Ordinary instructions", cache_control: breakpoint }],
+		messages: [{ content: [{ text: message.content, cache_control: breakpoint }] }],
+	});
+	const { systemPrompt, userPrompt } = buildBatonPrompts(undefined, prose);
+	const helper = JSON.parse(bodies[1]);
+	expect(helper.system).toEqual([{ type: "text", text: systemPrompt }]);
+	expect(contentText(helper.messages[0].content)).toBe(userPrompt);
+	expect(bodies[1]).not.toMatch(/"cache_control"\s*:/);
 });

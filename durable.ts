@@ -40,6 +40,7 @@ import {
 import { attachVirtualRequestScope, type VirtualModelDefinition } from "@earendil-works/pi-virtual-models";
 import { BatonStateDoc } from "@earendil-works/pi-virtual-models/durable";
 import { int, obj, opt, str } from "@earendil-works/pi-schema";
+import { markFirstUserCacheBreakpoint } from "./src/anthropic-cache.ts";
 import {
 	blockText,
 	buildProseTranscript,
@@ -293,7 +294,7 @@ export function narrowDurable(options: NarrowDurableOptions) {
 								...context.messages.map((m) => ({ role: "user" as const, content: m.content, timestamp: m.timestamp })),
 							],
 						},
-						{ ...opts, cacheRetention: "none" },
+						opts,
 					);
 				},
 			});
@@ -399,6 +400,14 @@ export function narrowDurable(options: NarrowDurableOptions) {
 					if (!c) return undefined;
 					const tail = config.stageReadSlices ? c.stage.render() : undefined;
 					return tail ? attachVirtualRequestScope({ messages }, { state: { narrowTail: tail } }) : undefined;
+				},
+
+				beforeProviderRequest: async ({ model, payload }, api, ctx) => {
+					if (!config.enabled || model.provider !== "anthropic" || model.api !== "anthropic-messages"
+						|| URL.parse(model.baseUrl)?.origin !== "https://api.anthropic.com") return undefined;
+					if (!(await currentState(api, ctx))) return undefined;
+					const marked = markFirstUserCacheBreakpoint(payload);
+					return marked === payload ? undefined : { payload: marked };
 				},
 
 				afterResponse: async (message, api, ctx) => {

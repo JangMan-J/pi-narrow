@@ -1,4 +1,4 @@
-import type { Api, AssistantMessage, Model, Usage } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, CacheRetention, Model, Usage } from "@earendil-works/pi-ai";
 import type { BatonThinkingLevel } from "./config.ts";
 import { buildBatonPrompts } from "./ledger.ts";
 
@@ -66,7 +66,12 @@ export interface BatonResult {
 export type CompleteFn = (
 	model: Model<Api>,
 	context: { systemPrompt: string; messages: Array<{ role: "user"; content: string; timestamp: number }> },
-	options: { reasoning?: Exclude<BatonThinkingLevel, "off">; maxTokens: number; signal?: AbortSignal },
+	options: {
+		reasoning?: Exclude<BatonThinkingLevel, "off">;
+		maxTokens: number;
+		signal?: AbortSignal;
+		cacheRetention?: CacheRetention;
+	},
 ) => Promise<AssistantMessage>;
 
 export async function runBatonSynthesis(req: {
@@ -84,7 +89,13 @@ export async function runBatonSynthesis(req: {
 	const response = await req.complete(
 		req.model,
 		{ systemPrompt, messages: [{ role: "user", content: userPrompt, timestamp: started }] },
-		{ ...(reasoning ? { reasoning } : {}), maxTokens: req.maxTokens, ...(req.signal ? { signal: req.signal } : {}) },
+		{
+			...(reasoning ? { reasoning } : {}),
+			maxTokens: req.maxTokens,
+			...(req.signal ? { signal: req.signal } : {}),
+			// The digest has its own one-off prompt, separate from the main conversation.
+			cacheRetention: "none",
+		},
 	);
 	if (response.stopReason === "error" || response.stopReason === "aborted") {
 		throw new Error(response.errorMessage || `baton helper ${response.stopReason}`);
