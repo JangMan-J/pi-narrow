@@ -301,6 +301,17 @@ describe("ledger and cut", () => {
 			call,
 		]);
 	});
+
+	it("extracts trailing <narrow_checkpoint> at the end of a reply and trims trailing whitespace", () => {
+		const msg = fauxAssistantMessage([
+			{ type: "text", text: "Final answer.\n\n<narrow_checkpoint>Checked manifest; no edits made.</narrow_checkpoint>" },
+		]);
+		const extracted = extractCheckpoint(msg);
+		expect(extracted?.summary).toBe("Checked manifest; no edits made.");
+		expect(extracted?.message.content).toEqual([
+			{ type: "text", text: "Final answer." },
+		]);
+	});
 });
 
 describe("retention and window-scaled caps", () => {

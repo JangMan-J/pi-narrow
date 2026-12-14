@@ -867,14 +867,26 @@ describe("extension turn_end swap", () => {
 			return fauxAssistantMessage("Checkpoint-aware synthesis");
 		};
 		await h.fire("session_start");
-		expect(h.route("prompt")).toMatchObject({ systemAppend: expect.stringContaining("<narrow_checkpoint>") });
+		expect(h.route("prompt")).not.toHaveProperty("systemAppend");
+		const promptGuidelines = ["existing rule"];
+		await h.fire("before_agent_start", { systemPromptOptions: { promptGuidelines } });
+		expect(promptGuidelines).toEqual(["existing rule", expect.stringContaining("<narrow_checkpoint>")]);
+		// Re-running does not duplicate the guideline, and turning checkpoints off removes it.
+		await h.fire("before_agent_start", { systemPromptOptions: { promptGuidelines } });
+		expect(promptGuidelines).toHaveLength(2);
+		await h.run("checkpoints off");
+		await h.fire("before_agent_start", { systemPromptOptions: { promptGuidelines } });
+		expect(promptGuidelines).toEqual(["existing rule"]);
+		await h.run("checkpoints on");
+		await h.fire("before_agent_start", { systemPromptOptions: { promptGuidelines } });
+		expect(promptGuidelines).toHaveLength(2);
 
 		session.appendMessage({ role: "system", content: "Base", timestamp: 1 });
 		session.appendMessage({ role: "user", content: "Investigate " + WORDS, timestamp: 2 });
 
 		const m1 = fauxAssistantMessage([
 			{ type: "thinking", thinking: "**Opaque**", thinkingSignature: '{"id":"rs_1"}' },
-			{ type: "text", text: "<narrow_checkpoint>Confirmed hypothesis A from logs.</narrow_checkpoint>\nChecking next." },
+			{ type: "text", text: "Checking next.\n\n<narrow_checkpoint>Confirmed hypothesis A from logs.</narrow_checkpoint>" },
 		]);
 		const end1 = await h.fire("message_end", { message: m1 });
 		expect(JSON.stringify(end1?.message)).not.toContain("<narrow_checkpoint>");

@@ -17,7 +17,8 @@ import {
 	blockText,
 	buildRetainedCheckpointEdits,
 	CHECKPOINT_ENTRY,
-	CHECKPOINT_SYSTEM_APPEND,
+	CHECKPOINT_GUIDELINE,
+	CHECKPOINT_GUIDELINE_PREFIX,
 	closeDealer,
 	createEmptyLedger,
 	defaultArtifactsDbPath,
@@ -162,12 +163,10 @@ export default function piNarrow(pi: ExtensionAPI) {
 				if (!physical) throw new Error("pi-narrow: no target model. Select a model, then run /narrow on.");
 				const conversational = req.purpose === "prompt" || req.purpose === "continuation" || req.purpose === "retry" || req.purpose === "subagent";
 				const tail = conversational && canStageSlices(physical) ? stage.render() : undefined;
-				const systemAppend = conversational && config.checkpoints ? CHECKPOINT_SYSTEM_APPEND : undefined;
 				return {
 					model: physical,
 					thinkingLevel: req.thinkingLevel,
 					...(tail ? { ephemeralTail: tail } : {}),
-					...(systemAppend ? { systemAppend } : {}),
 				};
 			},
 		});
@@ -270,6 +269,18 @@ export default function piNarrow(pi: ExtensionAPI) {
 			}
 		}
 		monitor(ctx, undefined, selected);
+	});
+
+	pi.on("before_agent_start", (event, ctx) => {
+		latestCtx = ctx;
+		const guidelines = event.systemPromptOptions?.promptGuidelines;
+		if (!Array.isArray(guidelines)) return;
+		for (let i = guidelines.length - 1; i >= 0; i--) {
+			if (guidelines[i]?.startsWith(CHECKPOINT_GUIDELINE_PREFIX)) guidelines.splice(i, 1);
+		}
+		if (config.enabled && config.checkpoints && isNarrowSelected(ctx)) {
+			guidelines.push(CHECKPOINT_GUIDELINE);
+		}
 	});
 
 	pi.on("turn_start", (_event, ctx) => {

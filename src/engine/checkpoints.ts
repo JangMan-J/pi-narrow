@@ -4,9 +4,13 @@ import type { WindowEntry } from "./turns.ts";
 export const CHECKPOINT_ENTRY = "pi-narrow.checkpoint";
 export const CHECKPOINT_OPEN = "<narrow_checkpoint>";
 export const CHECKPOINT_CLOSE = "</narrow_checkpoint>";
+export const CHECKPOINT_GUIDELINE_PREFIX = "pi-narrow checkpoint:";
 
-export const CHECKPOINT_SYSTEM_APPEND =
-	"# Reasoning checkpoints (required on every assistant response)\nOn EVERY assistant turn (every tool-call turn and every reply to the user), output exactly 1-3 concise sentences summarizing your current reasoning, findings, decisions, or ruled-out paths enclosed in <narrow_checkpoint>...</narrow_checkpoint>. Emit the <narrow_checkpoint> block FIRST, before any tool call or visible prose. Never omit the block on any turn. It is captured as an internal reasoning note and stripped from user-facing prose, so do not refer to it outside the tag.";
+export const CHECKPOINT_GUIDELINE =
+	`${CHECKPOINT_GUIDELINE_PREFIX} end every final reply to the user with 1-3 concise sentences summarizing your current reasoning, findings, decisions, or ruled-out paths, between ${CHECKPOINT_OPEN} and ${CHECKPOINT_CLOSE}. It is captured internally and stripped from user-facing prose, so never refer to it.`;
+
+/** @deprecated Use CHECKPOINT_GUIDELINE via promptGuidelines in before_agent_start. */
+export const CHECKPOINT_SYSTEM_APPEND = CHECKPOINT_GUIDELINE;
 
 export interface CheckpointData {
 	/** Optional explicit target entry ID; when omitted (appended in message_end), binds to the immediately following assistant entry. */
@@ -30,7 +34,7 @@ export function splitCheckpointText(text: string): { rest: string; notes: string
 		cursor = close < 0 ? "" : afterOpen.slice(close + CHECKPOINT_CLOSE.length);
 	}
 	if (notes.length === 0) return { rest: text, notes };
-	return { rest: (kept + cursor).replace(/^\s+/, ""), notes };
+	return { rest: (kept + cursor).trim(), notes };
 }
 
 /** Strip in-flight <narrow_checkpoint> tags from assistant markdown while streaming; message_end renders ◇ Reasoning once above the turn. */
