@@ -847,7 +847,7 @@ describe("extension turn_end swap", () => {
 		const end = await h.fire("message_end", { message: msg });
 		expect(end).toBeUndefined(); // native thinking left untouched
 		const note = h.events.find(e => e.customType === "pi-narrow.checkpoint");
-		expect(note?.data.summary).toContain("Ruled out cache drift");
+		expect((note?.data as { summary?: string })?.summary).toContain("Ruled out cache drift");
 	});
 
 	it("delegates to normal Pi compaction at the hard cap when no usable synthesis is ready", async () => {

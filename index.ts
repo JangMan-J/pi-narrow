@@ -1,6 +1,6 @@
 /** Pi extension: route to the selected physical model, spill tools and compact at turn boundaries. */
 import { existsSync, readFileSync } from "node:fs";
-import type { Api, AssistantMessage, Message, Model } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, Message, Model, ThinkingContent } from "@earendil-works/pi-ai";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, ProjectedSessionEntry, SessionBoundaryDraft } from "@earendil-works/pi-coding-agent";
 import { convertToLlm, estimateTokens } from "@earendil-works/pi-coding-agent";
@@ -312,7 +312,7 @@ export default function piNarrow(pi: ExtensionAPI) {
 		if (!summary) {
 			// Models that ignore the tag instruction still produce native reasoning; capture it so a note always lands.
 			const native = assistant.content
-				.filter(b => b.type === "thinking" && !b.redacted)
+				.filter((b): b is ThinkingContent => b.type === "thinking" && !b.redacted)
 				.map(b => b.thinking.trim())
 				.filter(Boolean)
 				.join("\n");

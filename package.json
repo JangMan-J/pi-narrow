@@ -1,6 +1,6 @@
 {
   "name": "@jangmanj/pi-narrow",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "A sliding Pi context window with asynchronous same-model synthesis and SQLite-spilled tool artifacts",
   "license": "MIT",
   "author": "JangMan-J",
