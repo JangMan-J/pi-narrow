@@ -429,6 +429,7 @@ export default function piNarrow(pi: ExtensionAPI) {
 			tokens,
 			ledger,
 			ephemeral: canStageSlices(model) ? stage.render() : undefined,
+			checkpoints: activeCheckpoints(ctx),
 			estimate: estimateTokens,
 			replacementTokens: summary => estimateTokens(convertToLlm([{
 				role: "compactionSummary", summary, timestamp: Date.now(), tokensBefore: tokens,
@@ -474,6 +475,7 @@ export default function piNarrow(pi: ExtensionAPI) {
 			thinkingLevel: ctx.routedModel?.thinkingLevel ?? ctx.thinkingLevel,
 			options: { sessionId: ctx.sessionManager.getSessionId() },
 			ephemeral: canStageSlices(model) ? stage.render() : undefined,
+			checkpoints,
 			delegateHardCompaction: true,
 			estimate: estimateTokens,
 			replacementTokens: summary => estimateTokens(convertToLlm([{

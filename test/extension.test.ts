@@ -908,6 +908,8 @@ describe("extension turn_end swap", () => {
 		const postSwapWire = JSON.stringify(session.buildSessionProjection().messages);
 		expect(postSwapWire).toContain("Checkpoint-aware synthesis");
 		expect(postSwapWire).toContain("Retained decision B");
+		// The dropped span's checkpoint must survive mechanically even though the fork document omits it.
+		expect(postSwapWire).toContain("Confirmed hypothesis A");
 		expect(postSwapWire).not.toContain("OFF_BRANCH_SECRET");
 	});
 });
