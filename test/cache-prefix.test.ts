@@ -34,7 +34,7 @@ async function fixture(settingsPatch: object = {}) {
 		vi.unstubAllEnvs();
 		rmSync(dir, { recursive: true, force: true });
 	});
-	writeFileSync(join(dir, "narrow.json"), JSON.stringify({ sliceTtlTurns: 1, ...settingsPatch }));
+	writeFileSync(join(dir, "narrow.json"), JSON.stringify({ sliceTtlTurns: 1, checkpoints: false, ...settingsPatch }));
 	const marker = "middle of the source fixture";
 	const lines = Array.from({ length: 500 }, (_, i) => `line ${i}: this line is deliberately long enough to spill`);
 	lines[239] = marker;
@@ -117,7 +117,7 @@ it("keeps the provider request prefix across /narrow on and off, including a spi
 
 it("sends the same prefix on the fork, then recalls a spill from the compacted session", async () => {
 	const { session, faux, marker } = await fixture({
-		softCeilingTokens: 16000, hardCeilingTokens: 80000, keepRecentBytes: 1024,
+		softCeilingTokens: 16000, hardCeilingTokens: 80000, keepRecentTokens: 256,
 	});
 	const foreground: Message[][] = [];
 	const forks: Message[][] = [];

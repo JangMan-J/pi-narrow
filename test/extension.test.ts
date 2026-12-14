@@ -71,7 +71,7 @@ function setup(config: Record<string, unknown>) {
 			enabled: true,
 			softCeilingTokens: 16_000,
 			hardCeilingTokens: 40_000,
-			keepRecentBytes: 24_020,
+			keepRecentTokens: 6_005,
 			lastTarget: { provider: "p", id: "m" },
 			...config,
 		}),
@@ -268,11 +268,11 @@ describe("Narrow activity", () => {
 			panel = factory({ requestRender: () => {} }, { ...h.ctx.ui.theme, bold: (s: string) => s }, {}, done.resolve);
 			return done.promise;
 		};
-		const command = h.runWindow("synthesis");
-		expect(panel.render(80).join("\n")).toContain("No completed synthesis");
+		const command = h.runWindow("activity");
+		expect(panel.render(80).join("\n")).toContain("Background synthesis started");
 		response.resolve(fauxAssistantMessage("The last document."));
 		await settle();
-		expect(panel.render(80).join("\n")).toContain("The last document.");
+		expect(panel.render(80).join("\n")).toContain("Synthesis ready");
 		panel.handleInput("\x1b");
 		await command;
 	});
@@ -402,8 +402,8 @@ describe("/window command", () => {
 			const comp = factory({ requestRender: () => {} }, { fg: (_c: string, t: string) => t, bold: (t: string) => t, inverse: (t: string) => t }, {}, () => {});
 			mountedTab = comp.getActiveTab();
 		};
-		await h.runWindow("refs");
-		expect(mountedTab).toBe("refs");
+		await h.runWindow("activity");
+		expect(mountedTab).toBe("activity");
 	});
 });
 
@@ -488,7 +488,7 @@ describe("stock staged reads", () => {
 
 describe("extension turn_end swap", () => {
 	it("forks the projected tool boundary and preserves a later correction and tool exchange outside the overlap", async () => {
-		const h = setup({ keepRecentBytes: 512 });
+		const h = setup({ keepRecentTokens: 128 });
 		const session = SessionManager.inMemory();
 		h.ctx.sessionManager = session;
 		const end = (reason = "stop") => h.turnEnd(session.buildSessionProjection().entries, 18_000, reason);
@@ -743,8 +743,8 @@ describe("extension turn_end swap", () => {
 		expect(swap?.entries[0].firstKeptEntryId).toBeNull();
 	});
 
-	it("declines a fork that cannot fit its output, rejects an oversized retained tail, and delegates when tail is off", async () => {
-		const h = setup({ keepTail: true, keepRecentBytes: 200_000 });
+	it("declines a fork that cannot fit its output and rejects an oversized retained tail", async () => {
+		const h = setup({ keepTail: true, keepRecentTokens: 50_000 });
 		h.ctx.modelRegistry.find("p", "m").contextWindow = 24_000;
 		const entries = [h.user("user", WORDS.repeat(5)), h.assistant("answer", 18_000)];
 		expect(await h.turnEnd(entries, 18_000)).toBeUndefined();
@@ -755,7 +755,7 @@ describe("extension turn_end swap", () => {
 		expect(h.savedLedgers).toHaveLength(0);
 
 		await h.run("tail off");
-		expect(await h.turnEnd(huge, 21_000, "toolUse")).toEqual({ compact: true });
+		expect(await h.turnEnd(huge, 21_000, "toolUse")).toBeUndefined();
 	});
 
 	it("does nothing below the soft ceiling", async () => {
@@ -766,7 +766,7 @@ describe("extension turn_end swap", () => {
 	});
 
 	it("swaps repeatedly across completed tool batches with a single user prompt, yields batches when ready, and adopts while idle", async () => {
-		const h = setup({ keepRecentBytes: 900 });
+		const h = setup({ keepRecentTokens: 225 });
 		const session = SessionManager.inMemory();
 		h.ctx.sessionManager = session;
 		h.ctx.isIdle = () => false;
@@ -845,7 +845,7 @@ describe("extension turn_end swap", () => {
 	});
 
 	it("captures active-branch reasoning checkpoints off-wire and restores retained ones on swap", async () => {
-		const h = setup({ checkpoints: true, keepRecentBytes: 400 });
+		const h = setup({ checkpoints: true, keepRecentTokens: 100 });
 		const session = SessionManager.inMemory();
 		h.ctx.sessionManager = session;
 		const forkInputs: Message[][] = [];

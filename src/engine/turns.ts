@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Message } from "@earendil-works/pi-ai";
+import { estimateTextTokens } from "./ledger.ts";
 
 /** The contribution after context edits, not the raw session record. */
 export interface WindowEntry {
@@ -53,9 +54,14 @@ export function isCutBoundaryStart(entry: WindowEntry): boolean {
  * Completed tool batches and user turns are both legal cuts; toolCall/toolResult
  * pairs (including intervening steers) are never split.
  */
-export function selectCut(entries: readonly WindowEntry[], budget: number, _active = false): number {
+export function selectCut(
+	entries: readonly WindowEntry[],
+	budgetTokens: number,
+	_active = false,
+	estimate: (message: Message) => number = (m) => (m.role === "system" ? 0 : estimateTextTokens(blockText(m.content))),
+): number {
 	let cut = entries.length;
-	let remaining = budget;
+	let remaining = budgetTokens;
 	let sawAssistant = false;
 	const results = new Set<string>();
 	for (let i = entries.length - 1; i >= 0; i--) {
@@ -64,7 +70,7 @@ export function selectCut(entries: readonly WindowEntry[], budget: number, _acti
 		// A steer can appear after a call but before its result. It is not a safe cut.
 		for (let j = entry.messages.length - 1; j >= 0; j--) {
 			const message = entry.messages[j]!;
-			remaining -= replayBytes(message);
+			if (message.role !== "system") remaining -= estimate(message);
 			if (message.role === "toolResult") results.add(message.toolCallId);
 			if (message.role === "assistant") {
 				sawAssistant = true;

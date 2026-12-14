@@ -293,6 +293,47 @@ export class NarrowArtifactStore {
     };
   }
 
+  /**
+   * Bound the store: delete oldest artifacts until total raw bytes fit maxBytes.
+   * Refs in `protect` (cited by the active branch) are never pruned, so live context stays recallable.
+   */
+  prune(maxBytes: number, protect?: ReadonlySet<string>): number {
+    if (!Number.isFinite(maxBytes) || maxBytes <= 0) return 0;
+    const protectedRefs = protect ?? new Set<string>();
+    let removed = 0;
+    // Oldest first; skip protected refs so cited artifacts survive even past the ceiling.
+    const rows = this.db
+      .prepare(
+        `SELECT ref, byte_len FROM artifact_blobs ORDER BY created_at_ms ASC, ref ASC`,
+      )
+      .all() as Array<{ ref: string; byte_len: number }>;
+    let total = rows.reduce((sum, r) => sum + Number(r.byte_len), 0);
+    const deleteBlob = this.db.prepare(`DELETE FROM artifact_blobs WHERE ref = ?`);
+    const deleteChunks = this.db.prepare(`DELETE FROM artifact_chunks WHERE ref = ?`);
+    const deleteFts = this.db.prepare(`DELETE FROM artifact_fts WHERE ref = ?`);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const row of rows) {
+        if (total <= maxBytes) break;
+        if (protectedRefs.has(row.ref)) continue;
+        deleteBlob.run(row.ref);
+        deleteChunks.run(row.ref);
+        deleteFts.run(row.ref);
+        total -= Number(row.byte_len);
+        removed += 1;
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback failure
+      }
+      throw err;
+    }
+    return removed;
+  }
+
   recall(options: RecallOptions): RecallResult {
     const meta = this.getMeta(options.ref);
     if (!meta) {

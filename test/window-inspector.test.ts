@@ -1,5 +1,6 @@
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, it, vi } from "vitest";
+import { softCeilingSteps } from "../src/engine/index.ts";
 import {
   parseTokenInput,
   plainWindowTheme,
@@ -15,35 +16,18 @@ function sampleData(overrides: Partial<WindowInspectorData> = {}): WindowInspect
     contextWindow: 1_000_000,
     softCeilingTokens: 136_000,
     hardCeilingTokens: 180_000,
-    keepRecentBytes: 131_072,
+    keepRecentTokens: 32_000,
     keepTail: true,
     epoch: 2,
     synthesisMaxTokens: 8192,
     synthesisNote: "idle",
     spillEnabled: true,
-    stageReadSlices: true,
+    spillRetentionBytes: 64 * 1024 * 1024,
     stagedCount: 1,
     stagedBytes: 8_192,
-    refs: [
-      {
-        ref: "ref:abc12345",
-        sha256: "abc12345deadbeef",
-        toolName: "read",
-        byteLen: 12_288,
-        lineCount: 310,
-        sourcePath: "src/daemon/runtime.ts",
-        createdAtMs: 1_700_000_000_000,
-      },
-      {
-        ref: "ref:def67890",
-        sha256: "def67890cafebabe",
-        toolName: "bash",
-        byteLen: 24_576,
-        lineCount: 640,
-        label: "npm test",
-        createdAtMs: 1_700_000_001_000,
-      },
-    ],
+    checkpoints: true,
+    refsTotalCount: 2,
+    refsTotalBytes: 36_864,
     ...overrides,
   };
 }
@@ -63,22 +47,14 @@ describe("parseTokenInput", () => {
 });
 
 describe("WindowInspectorOverlay", () => {
-  it("shows recent activity, costs and the full wrapped document, independent of the refs filter", () => {
+  it("shows recent activity and costs on the activity tab", () => {
     const overlay = new WindowInspectorOverlay({
-      data: sampleData({ activity: ["12:34:56  Emergency fallback"], costs: "2 requests · ~$0.12",
-        document: "Verified startup " + "word ".repeat(240) + "final instruction" }),
-      initialTab: "refs",
+      data: sampleData({ activity: ["12:34:56  Emergency fallback"], costs: "2 requests · ~$0.12" }),
+      initialTab: "activity",
     });
-    overlay.handleInput("x");
-    overlay.handleInput("\t");
-    expect(overlay.getActiveTab()).toBe("activity");
     const history = overlay.render(80).join("\n");
     expect(history).toContain("Emergency fallback");
     expect(history).toContain("$0.12");
-    overlay.handleInput("\t");
-    expect(overlay.render(80).join("\n")).toContain("Verified startup");
-    for (let i = 0; i < 3; i++) overlay.handleInput("\x1b[6~");
-    expect(overlay.render(80).join("\n")).toContain("final instruction");
   });
 
   it.each([80, 120])("aligns wrapped activity at %i columns", (width) => {
@@ -92,18 +68,22 @@ describe("WindowInspectorOverlay", () => {
     expect(lines[6].indexOf("word")).toBe(lines[4].indexOf("Window"));
   });
 
-  it("renders the shared frame with title, badge, tabs, controls, status, and keys", () => {
+  it("renders the shared frame with title, badge, two tabs, controls, status, and keys", () => {
     const overlay = new WindowInspectorOverlay({ data: sampleData(), theme: plainWindowTheme });
     const lines = overlay.render(100);
     const out = lines.join("\n");
     expect(lines[0]).toContain("Window Inspector");
     expect(lines[0]).toContain("on · 2 refs");
     expect(lines[1]).toContain("Window");
-    expect(lines[1]).toContain("Spilled Refs");
+    expect(lines[1]).toContain("Activity");
+    expect(lines[1]).not.toContain("Spilled Refs");
+    expect(lines[1]).not.toContain("Synthesis");
     expect(out).toContain("Sliding window");
     expect(out).toContain("Soft cap");
     expect(out).toContain("136k");
-    expect(out).toContain("48k / 1M (5%) · epoch 2 · idle");
+    expect(out).toContain("Reasoning notes");
+    expect(out).not.toContain("Stage read slices");
+    expect(out).toContain("48k / 1M (5%)");
     expect(out).toContain("Ctrl+T on/off");
   });
 
@@ -134,39 +114,38 @@ describe("WindowInspectorOverlay", () => {
     await flush();
     expect(onConfigure).toHaveBeenCalledWith({ softCeilingTokens: 96_000 });
 
-    // Move to Tail (row 3), enter "off"
-    overlay.handleInput("\x1b[B");
+    // Move to Tail (row 2), enter "off"
     overlay.handleInput("\x1b[B");
     overlay.handleInput("\r");
-    for (let i = 0; i < 4; i++) overlay.handleInput("\x7f");
+    for (let i = 0; i < 5; i++) overlay.handleInput("\x7f");
     for (const ch of "off") overlay.handleInput(ch);
     overlay.handleInput("\r");
     await flush();
     expect(onConfigure).toHaveBeenLastCalledWith({ keepTail: false });
   });
 
-  it("steps the byte overlap and output token budget independently, then prepares synthesis", async () => {
+  it("steps the token overlap and output budget independently, then prepares synthesis", async () => {
     const onConfigure = vi.fn(async (patch) => sampleData(patch));
     const onForceSwap = vi.fn(async () => sampleData({ synthesisNote: "preparing" }));
     const overlay = new WindowInspectorOverlay({ data: sampleData(), onConfigure, onForceSwap });
-    expect(overlay.render(100).join("\n")).toContain("128 KiB");
-    for (let i = 0; i < 3; i++) overlay.handleInput("\x1b[B");
+    expect(overlay.render(100).join("\n")).toContain("32k");
+    for (let i = 0; i < 2; i++) overlay.handleInput("\x1b[B"); // row 2 tail
     overlay.handleInput("\x1b[C");
     await flush();
-    expect(onConfigure).toHaveBeenCalledWith({ keepRecentBytes: 262144, keepTail: true });
-    overlay.handleInput("\x1b[B");
+    expect(onConfigure).toHaveBeenCalledWith({ keepRecentTokens: 64_000, keepTail: true });
+    overlay.handleInput("\x1b[B"); // row 3 synthesis limit
     overlay.handleInput("\x1b[C");
     await flush();
-    expect(onConfigure).toHaveBeenCalledWith({ synthesisMaxTokens: 16384 });
+    expect(onConfigure).toHaveBeenCalledWith({ synthesisMaxTokens: 16_384 });
 
-    for (let i = 0; i < 6; i++) overlay.handleInput("\x1b[B");
+    for (let i = 0; i < 7; i++) overlay.handleInput("\x1b[B"); // row 10 force swap
     overlay.handleInput("\r");
     await flush();
     expect(onForceSwap).toHaveBeenCalledTimes(1);
     expect(overlay.getData().synthesisNote).toBe("preparing");
   });
 
-  it("handles Kitty CSI-u digits, Left/Right preset stepping, and total refs badge", async () => {
+  it("steps the soft cap along the window-scaled ladder and handles Kitty CSI-u digits", async () => {
     const onConfigure = vi.fn(async (patch) => sampleData(patch));
     const overlay = new WindowInspectorOverlay({
       data: sampleData({ refsTotalCount: 301, refsTotalBytes: 4_208_396 }),
@@ -175,12 +154,13 @@ describe("WindowInspectorOverlay", () => {
     });
     expect(overlay.render(100)[0]).toContain("on · 301 refs (4.0 MiB)");
 
-    // Left/Right on Soft cap steps presets cleanly without switching tabs.
+    const steps = softCeilingSteps(1_000_000);
+    const next = steps[steps.findIndex((s) => s > 136_000)]!;
     overlay.handleInput("\x1b[B"); // Soft cap (136k)
-    overlay.handleInput("\x1b[C"); // Right -> 160k
+    overlay.handleInput("\x1b[C"); // Right -> next window-scaled step
     await flush();
     expect(overlay.getActiveTab()).toBe("window");
-    expect(onConfigure).toHaveBeenCalledWith({ softCeilingTokens: 160_000 });
+    expect(onConfigure).toHaveBeenCalledWith({ softCeilingTokens: next });
 
     // Typing Kitty CSI-u digit '9', '6', 'k' works when editing Soft cap.
     overlay.handleInput("\r");
@@ -193,21 +173,13 @@ describe("WindowInspectorOverlay", () => {
     expect(onConfigure).toHaveBeenLastCalledWith({ softCeilingTokens: 96_000 });
   });
 
-  it("switches to Spilled Refs tab, fuzzy-filters refs, refreshes, and closes on Esc", async () => {
+  it("switches to Activity tab, refreshes, and closes on Esc", async () => {
     const onRefresh = vi.fn(async () => sampleData({ epoch: 3 }));
     const onClose = vi.fn();
     const overlay = new WindowInspectorOverlay({ data: sampleData(), onRefresh, onClose });
 
-    overlay.handleInput("\t"); // Tab -> Spilled Refs
-    expect(overlay.getActiveTab()).toBe("refs");
-    let out = overlay.render(100).join("\n");
-    expect(out).toContain("src/daemon/runtime.ts");
-    expect(out).toContain("npm test");
-
-    for (const ch of "runtime") overlay.handleInput(ch);
-    out = overlay.render(100).join("\n");
-    expect(out).toContain("src/daemon/runtime.ts");
-    expect(out).not.toContain("npm test");
+    overlay.handleInput("\t"); // Tab -> Activity
+    expect(overlay.getActiveTab()).toBe("activity");
 
     overlay.handleInput("\x12"); // Ctrl+R
     await flush();

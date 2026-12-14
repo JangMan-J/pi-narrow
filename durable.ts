@@ -82,6 +82,7 @@ interface ConvState {
 	ledger: MechanicalLedger;
 	stage: EphemeralSliceStage;
 	synthesis: SynthesisWindow;
+	citedRefs: Set<string>;
 	streamOptions?: ConversationStreamOptions;
 	pendingUsage?: BeforeAgentStartResult["sidecarUsage"];
 	/** Last provider-reported prompt size of a response from this conversation. */
@@ -168,6 +169,7 @@ export function narrowDurable(options: NarrowDurableOptions) {
 				stage: new EphemeralSliceStage({ maxTotalBytes: config.maxStageBytes, ttlTurns: config.sliceTtlTurns }),
 				awaitingFirstResponse: false,
 				synthesis: new SynthesisWindow(),
+				citedRefs: new Set(),
 			};
 			states.set(id, s);
 		}
@@ -288,6 +290,7 @@ export function narrowDurable(options: NarrowDurableOptions) {
 						store: openStore,
 						stage: c.stage,
 						model: target,
+						protect: c.citedRefs,
 					});
 					c.ledger = recordToolResult(c.ledger, call.name, args, {
 						isError,
@@ -308,7 +311,12 @@ export function narrowDurable(options: NarrowDurableOptions) {
 					const c = await currentState(api, ctx);
 					if (!c) return undefined;
 					c.streamOptions = streamOptions;
-					const tail = config.stageReadSlices && supportsEphemeralStaging(target) ? c.stage.render() : undefined;
+					c.citedRefs = new Set();
+					for (const m of messages) {
+						const text = blockText(m.content);
+						for (const match of text.matchAll(/\bref:([0-9a-f]{8,})\b/gi)) c.citedRefs.add(match[1]!.toLowerCase());
+					}
+					const tail = supportsEphemeralStaging(target) ? c.stage.render() : undefined;
 					return tail ? attachVirtualRequestScope({ messages }, { state: { narrowTail: tail } }) : undefined;
 				},
 
@@ -365,7 +373,7 @@ export function narrowDurable(options: NarrowDurableOptions) {
 							...c.streamOptions, sessionId: provider?.sessionId,
 							...(usesAnchorBreakpoint(target) ? { onPayload: markFirstUserCacheBreakpoint } : {}),
 						},
-						ephemeral: config.stageReadSlices ? c.stage.render() : undefined,
+						ephemeral: supportsEphemeralStaging(target) ? c.stage.render() : undefined,
 						estimate: estimateMessageTokens,
 						replacementTokens: summary => estimateMessageTokens(anchor) +
 							estimateMessageTokens({ role: "user", content: summary, timestamp: api.now() }),

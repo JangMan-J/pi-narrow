@@ -20,8 +20,10 @@ import {
 	withReferences,
 	renderLedgerBlock,
 	extractCheckpoint,
+	hardRatioFor,
 	saveConfig,
 	selectCut,
+	softCeilingSteps,
 	spillThresholdForTool,
 	spillToolOutput,
 	supportsEphemeralStaging,
@@ -45,9 +47,10 @@ describe("config", () => {
 	it("ships the requested defaults", () => {
 		const c = loadConfig(join(tmp(), "none.json"));
 		expect(c.softCeilingTokens).toBe(136_000);
-		expect(c.keepRecentBytes).toBe(120_000);
+		expect(c.keepRecentTokens).toBe(30_000);
 		expect(c.keepTail).toBe(true);
 		expect(c.synthesisMaxTokens).toBe(8192);
+		expect(c.checkpoints).toBe(true);
 	});
 	it("converts v1 tail tokens once without reusing the helper model or losing thresholds", () => {
 		const path = join(tmp(), "narrow.json");
@@ -57,14 +60,14 @@ describe("config", () => {
 		}));
 		const c = loadConfig(path);
 		expect(c).toMatchObject({ version: 2, enabled: false, softCeilingTokens: 160000,
-			hardCeilingTokens: 200000, keepRecentBytes: 260000, synthesisMaxTokens: 8192 });
+			keepRecentTokens: 65000, synthesisMaxTokens: 8192 });
 		expect(c).not.toHaveProperty("batonModel");
 		saveConfig(path, c);
 		expect(loadConfig(path)).toEqual(c);
 	});
 	it("keeps hard above soft and parses shorthand", () => {
-		const c = normalizeConfig({ softCeilingTokens: 100_000, hardCeilingTokens: 90_000 });
-		expect(c.hardCeilingTokens).toBeGreaterThan(c.softCeilingTokens);
+		const b = effectiveWindowBounds(normalizeConfig({ softCeilingTokens: 100_000 }), 1_000_000);
+		expect(b.hardCeilingTokens).toBeGreaterThan(b.softCeilingTokens);
 		expect(parseTokenCount("136k")).toBe(136_000);
 		expect(parseTokenCount("0.2m")).toBe(200_000);
 		expect(parseTokenCount("nope")).toBeUndefined();
@@ -179,10 +182,10 @@ describe("ledger and cut", () => {
 				{ type: "text", text: "🚲", textSignature: "hidden" },
 			])] },
 		];
-		expect(selectCut(entries, 6, false)).toBe(1);
-		expect(selectCut(entries, 5, false)).toBe(3);
+		expect(selectCut(entries, 2, false)).toBe(1);
+		expect(selectCut(entries, 1, false)).toBe(3);
 		expect(selectCut(entries, 0, true)).toBe(3);
-		expect(selectCut(entries, 11, false)).toBe(0);
+		expect(selectCut(entries, 4, false)).toBe(0);
 	});
 	it("charges arguments and previews, not hidden tool details or signatures", () => {
 		const call = { ...fauxToolCall("ls", { path: "é" }, { id: "x" }), thoughtSignature: "z".repeat(999) };
@@ -192,11 +195,11 @@ describe("ledger and cut", () => {
 			{ id: "r", messages: [{ role: "toolResult", toolName: "ls", toolCallId: "x", isError: false,
 				content: [{ type: "text", text: "ref:test" }], details: { bulk: "z".repeat(999) }, timestamp: 2 }] },
 		];
-		const bytes = Buffer.byteLength('?xls{"path":"é"}xlsref:test');
-		expect(selectCut(entries, bytes, false)).toBe(0);
-		// 1 byte short of u+a+r still fits the completed tool batch [a, r]!
-		expect(selectCut(entries, bytes - 1, false)).toBe(1);
-		expect(selectCut(entries, 4, false)).toBe(3);
+		const tokens = 3; // u("?")=1 + a(toolCall, no prose)=0 + r("ref:test")=2
+		expect(selectCut(entries, tokens, false)).toBe(0);
+		// One token short of u+a+r still fits the completed tool batch [a, r]!
+		expect(selectCut(entries, tokens - 1, false)).toBe(1);
+		expect(selectCut(entries, 1, false)).toBe(3);
 	});
 	it("does not cut between an outstanding call and its result when a steer intervenes", () => {
 		const entries: WindowEntry[] = [
@@ -206,8 +209,8 @@ describe("ledger and cut", () => {
 			{ id: "r", messages: [{ role: "toolResult", toolName: "ls", toolCallId: "abc",
 				isError: false, content: [{ type: "text", text: "done" }], timestamp: 3 }] },
 		];
-		expect(selectCut(entries, 15, false)).toBe(4);
-		expect(selectCut(entries, 24, true)).toBe(1);
+		expect(selectCut(entries, 0, false)).toBe(4);
+		expect(selectCut(entries, 3, true)).toBe(1);
 		expect(selectCut(entries, 0, true)).toBe(4);
 	});
 	it("carries one document across repeated emergencies, not a stack of fallback ledgers", () => {
@@ -252,16 +255,16 @@ describe("ledger and cut", () => {
 		];
 		// Overlap off during active run: cuts after batch 3 rather than pinning u0..r3 into the tail.
 		expect(selectCut(entries, 0, true)).toBe(entries.length);
-		// Budget fits only batch 3 (~430 bytes): cuts right at a3, never splitting steer2/r2 from a2.
-		expect(entries[selectCut(entries, 500, true)]?.id).toBe("a3");
-		// Budget fits batches 2 (including steer2) and 3 (~900 bytes): cuts at a2, never at steer2 or r2.
-		expect(entries[selectCut(entries, 950, true)]?.id).toBe("a2");
+		// Budget fits only batch 3 (~100 tokens): cuts right at a3, never splitting steer2/r2 from a2.
+		expect(entries[selectCut(entries, 100, true)]?.id).toBe("a3");
+		// Budget fits batches 2 (including steer2) and 3 (~203 tokens): cuts at a2, never at steer2 or r2.
+		expect(entries[selectCut(entries, 203, true)]?.id).toBe("a2");
 	});
 
 	it("skips ephemeral read staging on prefix-bound OpenAI Responses reasoning models", () => {
 		const store = new NarrowArtifactStore(":memory:");
 		const stage = new EphemeralSliceStage({ maxTotalBytes: 49_152, ttlTurns: 2 });
-		const config = normalizeConfig({ stageReadSlices: true, readSpillThresholdBytes: 1024 });
+		const config = normalizeConfig({ readSpillThresholdBytes: 1024 });
 		const codexModel = { api: "openai-codex-responses", reasoning: true };
 		const claudeModel = { api: "anthropic-messages", reasoning: true };
 
@@ -297,5 +300,41 @@ describe("ledger and cut", () => {
 			{ type: "thinking", thinking: "**Heading**", thinkingSignature: '{"id":"rs_1"}' },
 			call,
 		]);
+	});
+});
+
+describe("retention and window-scaled caps", () => {
+	it("prunes oldest artifacts past the byte ceiling but never protects-cited refs", () => {
+		const s = new NarrowArtifactStore(":memory:");
+		const a = s.put("a".repeat(4000), { toolName: "bash", nowMs: 1 });
+		const b = s.put("b".repeat(4000), { toolName: "bash", nowMs: 2 });
+		const c = s.put("c".repeat(4000), { toolName: "bash", nowMs: 3 });
+		// Ceiling fits two artifacts; the oldest (a) would go, but it is cited.
+		const removed = s.prune(8000, new Set([a.ref]));
+		expect(removed).toBe(1);
+		expect(s.getMeta(a.ref)).toBeDefined();
+		expect(s.getMeta(b.ref)).toBeUndefined();
+		expect(s.getMeta(c.ref)).toBeDefined();
+		// Without protection the oldest goes next.
+		expect(s.prune(4000)).toBe(1);
+		expect(s.getMeta(a.ref)).toBeUndefined();
+		expect(s.getMeta(c.ref)).toBeDefined();
+		s.close();
+	});
+
+	it("scales the soft ladder to the window and decays the hard multiplier quadratically", () => {
+		const steps = softCeilingSteps(1_000_000);
+		expect(steps[0]).toBe(50_000);
+		expect(steps[steps.length - 1]).toBe(700_000);
+		expect(steps).toHaveLength(9);
+		for (let i = 1; i < steps.length; i++) expect(steps[i]).toBeGreaterThan(steps[i - 1]!);
+		// Lowest soft step gets the full 1.25 multiplier; highest gets 1.1.
+		expect(hardRatioFor(steps[0]!, 1_000_000)).toBeCloseTo(1.25, 5);
+		expect(hardRatioFor(steps[steps.length - 1]!, 1_000_000)).toBeCloseTo(1.1, 5);
+		const mid = hardRatioFor((steps[0]! + steps[steps.length - 1]!) / 2, 1_000_000);
+		expect(mid).toBeCloseTo(1.1 + 0.15 * 0.25, 5);
+		// A smaller window rescales the whole ladder.
+		expect(softCeilingSteps(200_000)[0]).toBe(10_000);
+		expect(softCeilingSteps(200_000)[8]).toBe(140_000);
 	});
 });

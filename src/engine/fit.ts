@@ -79,5 +79,5 @@ export function measureWindow(
 	const project = (cut: number, added: number) => projectSwapTokens({
 		...base, estimatedDropped: dropped[cut]!, estimatedTrailing: trailing, summaryTokens: added,
 	});
-	return { firstConversation, project, unmodified: project(0, 0) };
+	return { firstConversation, project, unmodified: project(0, 0), trailing };
 }

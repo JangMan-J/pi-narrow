@@ -20,8 +20,8 @@ previous prefix. The Pi version number alone does not identify these fixes.
    when the live file changed since the snapshot.
 2. **Stage.** On models whose reasoning signatures are not prefix-bound, an un-edited read rides one or two requests as
    `ModelRoute.ephemeralTail`, never in history, so the model edits from exact text without a recall round trip. A
-   successful `edit`/`write` of that path evicts it. OpenAI Responses reasoning models skip `ephemeralTail` staging
-   and use `recall` directly so encrypted reasoning items never hit `prefix_mismatch` when slices expire.
+   successful `edit`/`write` of that path evicts it. Staging is automatic wherever the provider allows it — there is
+   no on/off toggle; on prefix-bound OpenAI Responses reasoning models it is skipped and `recall` is used instead.
 3. **Synthesize.** At 136k input tokens by default, Narrow sends one low-effort background request to the active
    physical model for concise cliff notes. It includes the projected conversation, system prompt, tools, prior handoff,
    tool evidence, valid reasoning blocks, and any active-branch reasoning checkpoints. It cannot execute tools, and its
@@ -78,13 +78,13 @@ Install the npm release in the fork with `pi install npm:@jangmanj/pi-narrow`. F
 /narrow off                back to the physical model; the extension goes inert (no virtual model, no spill/stage/swap, no writes); the tool set never changes
 /narrow status             thresholds, synthesis, last swap prediction and result, spill and stage
 /narrow soft 136k          start background synthesis at this many input tokens
-/narrow hard 180k          emergency threshold in input tokens
-/narrow tail 128k          overlap in bytes (128k = 128 KiB); tail off disables optional overlap
+/narrow tail 30k           overlap in tokens; tail off disables optional overlap
 /narrow output 8192        synthesis output token budget
-/narrow spill on|off       /narrow stage on|off
-/narrow checkpoints on|off capture per-turn reasoning summaries off-wire for TUI and swaps
+/narrow spill on|off       spill large tool outputs to the artifact store
+/narrow checkpoints on|off capture per-turn reasoning summaries off-wire for TUI and swaps (default on)
 /narrow swap               prepare now; adopt as soon as ready
-/window                    inspector and controls; /window refs lists stored artifacts
+/window                    inspector (Window + Activity tabs); reads the live model
+/window refs               list stored artifact refs
 /window activity           current branch’s timeline, token totals and estimated synthesis cost
 /window synthesis          last completed handoff, even if Narrow later discarded it
 ```
@@ -135,19 +135,20 @@ keeps that message verbatim and waits for later history to accumulate before cut
 
 | Key | Default | |
 |---|---|---|
-| `softCeilingTokens` | 136000 | start background synthesis |
-| `hardCeilingTokens` | 180000 | try the local fallback if needed |
-| `keepRecentBytes`, `keepTail` | 120000, true | UTF-8 payload budget for optional overlap; excludes signatures, tool metadata and system declarations |
+| `softCeilingTokens` | 136000 | start background synthesis; menu steps scale with the live model window (0.05×ctx … 0.70×ctx) |
+| `hardCeilingTokens` | derived | optional override; by default soft × a multiplier decaying quadratically 1.25→1.1 across the soft ladder, clamped to 82% of the window |
+| `keepRecentTokens`, `keepTail` | 30000, true | token budget of whole exchanges overlapping the snapshot; absolute breathing room for synthesis and model turns, not window-scaled |
 | `synthesisMaxTokens` | 8192 | output budget (including reasoning where applicable), capped by the model |
 | `spillEnabled`, `spillThresholdBytes` | true, 6 KiB | default per-tool threshold |
 | `readSpillThresholdBytes`, `searchSpillThresholdBytes` | 8 KiB, 4 KiB | read / grep-find-ls |
-| `stageReadSlices`, `maxStageBytes`, `sliceTtlTurns` | true, 48 KiB, 2 | ephemeral working set (skipped on prefix-bound OpenAI Responses reasoning models) |
-| `checkpoints` | false | capture per-turn foreground reasoning notes off-wire into TUI and active-branch swaps |
+| `spillRetentionBytes` | 64 MiB | artifact-store ceiling; oldest uncited refs prune past it (cited refs never prune) |
+| `maxStageBytes`, `sliceTtlTurns` | 48 KiB, 2 | ephemeral working set; staging is always on where the provider allows it (skipped on prefix-bound OpenAI Responses reasoning models), not a toggle |
+| `checkpoints` | true | capture per-turn foreground reasoning notes off-wire into TUI and active-branch swaps |
 
 Ceilings are clamped to the physical model's window (soft at most 70%, hard at most 82%).
 
 Version 1 settings load without modifying the file. The next settings save writes version 2.
-`keepRecentTokens` converts at four bytes per token unless `keepRecentBytes` is present. The former
+`keepRecentBytes` (legacy bytes) converts at four bytes per token; `keepRecentTokens` is used as-is. The former
 1,200-token helper default becomes 8,192; other `batonMaxTokens` values carry over. `batonModel` and
 `batonThinkingLevel` no longer select a helper: synthesis follows the active model and thinking level.
 The enabled flag, thresholds, spill settings and physical target carry over.

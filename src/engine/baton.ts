@@ -163,7 +163,9 @@ export class SynthesisWindow {
 					? "replacement would not save space"
 					: projected + extra >= limit
 						? "replacement would exceed context"
-						: undefined;
+						: size.trailing + b.replacementTokens(summary) + extra >= limit
+							? "replacement would exceed context"
+							: undefined;
 		if (rejectReason) {
 			this.cancel(rejectReason);
 			return;
@@ -199,13 +201,15 @@ export class SynthesisWindow {
 			if (cut <= size.firstConversation) return "no replaceable history";
 			if (projected >= size.unmodified) return "replacement would not save space";
 			if (projected + extra >= limit) return "replacement would exceed context";
+			// The live tail stays verbatim after the swap; if it alone fills the window, no cut helps.
+			if (size.trailing + added + extra >= limit) return "replacement would exceed context";
 			if (checkMargin && projected >= softCeilingTokens && size.unmodified - projected < margin && size.unmodified + extra < limit) {
 				return "savings too small above soft ceiling";
 			}
 			return projected + extra;
 		};
 
-		const cut = emergencyCut ?? selectCut(entries, config.keepTail ? config.keepRecentBytes : 0, b.active);
+		const cut = emergencyCut ?? selectCut(entries, config.keepTail ? config.keepRecentTokens : 0, b.active, b.estimate);
 		if (hard) {
 			if (this.job) this.cancel("hard ceiling reached before synthesis finished");
 			if (prepareOnly) {

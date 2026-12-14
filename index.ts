@@ -9,7 +9,6 @@ import { ACTIVITY, activityOf, adoption, readActivity, renderActivity, renderChe
 import { NarrowStatus } from "./src/tui/status.ts";
 import {
 	openWindowInspector,
-	parseByteInput,
 	type WindowConfigPatch,
 	type WindowInspectorData,
 	type WindowTab,
@@ -107,8 +106,14 @@ export default function piNarrow(pi: ExtensionAPI) {
 		return model?.api === VIRTUAL_API ? undefined : model;
 	};
 
-	const canStageSlices = (target: Model<Api> | undefined) => config.stageReadSlices && supportsEphemeralStaging(target);
-	const bounds = (ctx: ExtensionContext) => effectiveWindowBounds(config, resolveTarget(ctx)?.contextWindow);
+	const canStageSlices = (target: Model<Api> | undefined) => supportsEphemeralStaging(target);
+	// The live selected physical model when not routed; otherwise the wrapped target. Menus read this, not lastTarget.
+	const liveTarget = (ctx: ExtensionContext): Model<Api> | undefined => {
+		const m = ctx.model;
+		if (m && m.api !== VIRTUAL_API) return m as Model<Api>;
+		return resolveTarget(ctx);
+	};
+	const bounds = (ctx: ExtensionContext) => effectiveWindowBounds(config, liveTarget(ctx)?.contextWindow);
 
 	const synthesis = new SynthesisWindow(event => {
 		footer.setPhase(event.kind);
@@ -333,6 +338,7 @@ export default function piNarrow(pi: ExtensionAPI) {
 			store: openStore,
 			stage,
 			...(target ? { model: target } : {}),
+			protect: citedRefs(ctx),
 		});
 		const spilled = spill?.meta;
 		let result: { content: Array<{ type: "text"; text: string }>; details: unknown } | undefined;
@@ -380,6 +386,18 @@ export default function piNarrow(pi: ExtensionAPI) {
 			head: sourceEntry.type === "compaction",
 			messages: convertToLlm(messages),
 		})).filter(e => e.messages.length > 0);
+
+	/** Refs cited anywhere on the active branch; retention never prunes these. */
+	const citedRefs = (ctx: ExtensionContext): Set<string> => {
+		const refs = new Set<string>();
+		for (const entry of ctx.sessionManager.getBranch?.() ?? []) {
+			const texts: string[] = [];
+			if (entry.type === "message") texts.push(blockText((entry as { message?: { content?: unknown } }).message?.content));
+			if (entry.type === "compaction") texts.push((entry as { summary?: string }).summary ?? "");
+			for (const text of texts) for (const m of text.matchAll(/\bref:([0-9a-f]{8,})\b/gi)) refs.add(m[1]!.toLowerCase());
+		}
+		return refs;
+	};
 
 	const activeCheckpoints = (ctx: ExtensionContext, extra?: { entryId: string; summary: string }) => {
 		if (!config.checkpoints) return new Map<string, string>();
@@ -535,7 +553,8 @@ export default function piNarrow(pi: ExtensionAPI) {
 	const statusText = (ctx: ExtensionContext): string => {
 		const b = bounds(ctx);
 		const usage = ctx.getContextUsage();
-		const target = config.lastTarget ? config.lastTarget.provider + "/" + config.lastTarget.id : "(none)";
+		const live = liveTarget(ctx);
+		const target = live ? live.provider + "/" + live.id : "(none)";
 		const nowText =
 			usage?.tokens != null
 				? formatTokens(usage.tokens)
@@ -546,13 +565,13 @@ export default function piNarrow(pi: ExtensionAPI) {
 		const refStats = s ? s.stats() : { count: 0, totalBytes: 0 };
 		return [
 			"narrow " + (isNarrowSelected(ctx) && config.enabled ? "ON" : "off") + " • target " + target,
-			"window  soft " + formatTokens(b.softCeilingTokens) + " • hard " + formatTokens(b.hardCeilingTokens) + " • tail " + (config.keepTail ? formatBytes(config.keepRecentBytes) : "off") + " • now " + nowText,
+			"window  soft " + formatTokens(b.softCeilingTokens) + " • hard " + formatTokens(b.hardCeilingTokens) + " • tail " + (config.keepTail ? formatTokens(config.keepRecentTokens) : "off") + " • now " + nowText,
 			...(swapProbe ? ["swap    epoch " + String(swapProbe.epoch) + ": predicted " + formatTokens(swapProbe.estimated) + " → " + (swapProbe.actual !== undefined ? "actual " + formatTokens(swapProbe.actual) + " (" + (swapErrorPct(swapProbe)! >= 0 ? "+" : "") + String(swapErrorPct(swapProbe)) + "% error)" : "awaiting first response")] : []),
 			...(swapProbe ? ["savings predicted " + savings(swapProbe.before, swapProbe.estimated) + (swapProbe.actual !== undefined ? " • actual " + savings(swapProbe.before, swapProbe.actual) : "")] : []),
 			"synthesis   same model (low effort) • " + String(config.synthesisMaxTokens) + " output tokens • " + synthesis.note + " • epoch " + String(ledger.epoch),
 			"usage   " + readActivity(ctx.sessionManager.getBranch()).costs,
 			"spill   " + (config.spillEnabled ? "on" : "off") + " • default " + formatBytes(config.spillThresholdBytes) + " • read " + formatBytes(config.readSpillThresholdBytes) + " • search " + formatBytes(config.searchSpillThresholdBytes) + " • " + String(refStats.count) + " refs (" + formatBytes(refStats.totalBytes) + ") saved",
-			"stage   " + (config.stageReadSlices ? "on" : "off") + " • " + String(stage.list().length) + " slice(s) " + formatBytes(stage.totalBytes()) + " • checkpoints " + (config.checkpoints ? "on" : "off"),
+			"stage   " + (canStageSlices(live) ? "on" : "n/a (provider-bound)") + " • " + String(stage.list().length) + " slice(s) " + formatBytes(stage.totalBytes()) + " • checkpoints " + (config.checkpoints ? "on" : "off"),
 		].join("\n");
 	};
 
@@ -597,18 +616,18 @@ export default function piNarrow(pi: ExtensionAPI) {
 
 	const inspectorData = (ctx: ExtensionContext): WindowInspectorData => {
 		const b = bounds(ctx);
-		const target = resolveTarget(ctx);
+		const target = liveTarget(ctx);
 		const usage = ctx.getContextUsage();
 		const s = existingStore();
 		const refStats = s ? s.stats() : { count: 0, totalBytes: 0 };
 		return {
 			enabled: isNarrowSelected(ctx) && config.enabled,
-			targetLabel: config.lastTarget ? config.lastTarget.provider + "/" + config.lastTarget.id : "no target",
+			targetLabel: target ? target.provider + "/" + target.id : "no target",
 			tokens: usage?.tokens ?? undefined,
-			contextWindow: target?.contextWindow ?? ctx.model?.contextWindow ?? 0,
+			contextWindow: target?.contextWindow ?? 0,
 			softCeilingTokens: b.softCeilingTokens,
 			hardCeilingTokens: b.hardCeilingTokens,
-			keepRecentBytes: config.keepRecentBytes,
+			keepRecentTokens: config.keepRecentTokens,
 			keepTail: config.keepTail,
 			epoch: ledger.epoch,
 			synthesisMaxTokens: config.synthesisMaxTokens,
@@ -618,12 +637,11 @@ export default function piNarrow(pi: ExtensionAPI) {
 			spillThresholdBytes: config.spillThresholdBytes,
 			readSpillThresholdBytes: config.readSpillThresholdBytes,
 			searchSpillThresholdBytes: config.searchSpillThresholdBytes,
-			stageReadSlices: config.stageReadSlices,
+			spillRetentionBytes: config.spillRetentionBytes,
 			stagedCount: stage.list().length,
 			stagedBytes: stage.totalBytes(),
 			checkpoints: config.checkpoints,
 			...(swapProbe ? { swapProbe } : {}),
-			refs: s ? s.listRecent(500) : [],
 			refsTotalCount: refStats.count,
 			refsTotalBytes: refStats.totalBytes,
 		};
@@ -632,9 +650,9 @@ export default function piNarrow(pi: ExtensionAPI) {
 	const bool = (v: string | undefined) => v === "on" || v === "true" || v === "1";
 
 	const windowCommand = {
-		description: "Sliding window: [inspect|refs|activity|synthesis|on|off|status|soft 136k|hard 180k|tail 128k|output 8192|spill on|off|stage on|off|checkpoints on|off|swap]",
+		description: "Sliding window: [inspect|activity|refs|synthesis|on|off|status|soft 136k|tail 30k|output 8192|spill on|off|checkpoints on|off|swap]",
 		getArgumentCompletions: (prefix: string) =>
-			["inspect", "refs", "activity", "synthesis", "on", "off", "status", "soft ", "hard ", "tail ", "output ", "spill ", "stage ", "checkpoints ", "swap"]
+			["inspect", "activity", "refs", "synthesis", "on", "off", "status", "soft ", "tail ", "output ", "spill ", "checkpoints ", "swap"]
 				.filter((v) => v.startsWith(prefix.trim()))
 				.map((v) => ({ value: v, label: v })),
 		handler: async (args: string, ctx: ExtensionContext) => {
@@ -645,16 +663,25 @@ export default function piNarrow(pi: ExtensionAPI) {
 			const arg = rest.join(" ");
 			const say = (m: string, level: "info" | "warning" | "error" = "info") => ctx.ui.notify(m, level);
 
-			if (verb === "" || verb === "inspect" || verb === "refs" || verb === "activity" || verb === "synthesis") {
+			if (verb === "refs") {
+				const s = existingStore();
+				const refs = s ? s.listRecent(500) : [];
+				return say(refs.length
+					? refs.map(r => `ref:${r.ref} ${r.toolName} ${r.sourcePath ?? r.label ?? ""} ${r.lineCount}L ${formatBytes(r.byteLen)}`).join("\n")
+					: "No spilled refs.");
+			}
+			if (verb === "synthesis") {
+				return say(readActivity(ctx.sessionManager.getBranch()).document ?? "No completed synthesis on this branch.");
+			}
+			if (verb === "" || verb === "inspect" || verb === "activity") {
 				if (!ctx.hasUI || typeof ctx.ui.custom !== "function") {
-					if (verb === "activity" || verb === "synthesis") {
+					if (verb === "activity") {
 						const history = readActivity(ctx.sessionManager.getBranch());
-						if (verb === "synthesis") return say(history.document ?? "No completed synthesis on this branch.");
 						return say([history.costs, ...history.activity].join("\n"));
 					}
 					return say(statusText(ctx));
 				}
-				const initialTab: WindowTab = verb === "" || verb === "inspect" ? "window" : verb;
+				const initialTab: WindowTab = verb === "activity" ? "activity" : "window";
 				await openWindowInspector(ctx, {
 					data: inspectorData(ctx),
 					initialTab,
@@ -693,17 +720,17 @@ export default function piNarrow(pi: ExtensionAPI) {
 				case "off":
 					return say(await disableNarrow(ctx));
 				case "tail": {
-					const bytes = parseByteInput(arg, true);
-					if (bytes === undefined) return say("Usage: /window tail 128k | off (UTF-8 bytes)", "warning");
-					update(ctx, bytes ? { keepRecentBytes: bytes, keepTail: true } : { keepTail: false });
+					const off = /^(off|0|none)$/i.test(arg.trim());
+					const n = off ? 0 : parseTokenCount(arg);
+					if (n === undefined) return say("Usage: /window tail 30k | off (tokens)", "warning");
+					update(ctx, n ? { keepRecentTokens: n, keepTail: true } : { keepTail: false });
 					return say(statusText(ctx));
 				}
 				case "soft":
-				case "hard":
 				case "output": {
 					const n = parseTokenCount(arg);
 					if (!n) return say("Usage: /window " + verb + " " + (verb === "output" ? "8192" : "136k"), "warning");
-					update(ctx, verb === "soft" ? { softCeilingTokens: n } : verb === "hard" ? { hardCeilingTokens: n } : { synthesisMaxTokens: n });
+					update(ctx, verb === "soft" ? { softCeilingTokens: n } : { synthesisMaxTokens: n });
 					return say(statusText(ctx));
 				}
 				case "baton":
@@ -712,9 +739,6 @@ export default function piNarrow(pi: ExtensionAPI) {
 				case "spill":
 					update(ctx, { spillEnabled: bool(arg) });
 					return say("spill " + (config.spillEnabled ? "on" : "off"));
-				case "stage":
-					update(ctx, { stageReadSlices: bool(arg) });
-					return say("stage " + (config.stageReadSlices ? "on" : "off"));
 				case "checkpoints":
 					update(ctx, { checkpoints: bool(arg) });
 					return say("checkpoints " + (config.checkpoints ? "on" : "off"));
@@ -731,7 +755,7 @@ export default function piNarrow(pi: ExtensionAPI) {
 				case "status":
 					return say(statusText(ctx));
 				default:
-					return say("Unknown /window argument \"" + trimmed + "\" (expected inspect | refs | activity | synthesis | on | off | status | soft | hard | tail | output | spill | stage | checkpoints | swap)", "warning");
+					return say("Unknown /window argument \"" + trimmed + "\" (expected inspect | activity | refs | synthesis | on | off | status | soft | tail | output | spill | checkpoints | swap)", "warning");
 			}
 		},
 	};

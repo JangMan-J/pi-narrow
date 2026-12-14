@@ -58,7 +58,7 @@ async function setup(config: Record<string, unknown>, extraTools: unknown[] = []
 	const narrow = narrowDurable({
 		target,
 		dbPath: ":memory:",
-		config: { softCeilingTokens: 16_000, hardCeilingTokens: 60_000, keepRecentBytes: 32_000, ...config },
+		config: { softCeilingTokens: 16_000, hardCeilingTokens: 60_000, keepRecentTokens: 8_000, ...config },
 	});
 	const routed = withVirtualModelRouting(models, { models: [narrow.virtualModel] });
 	const registry = createRegistry();
@@ -93,7 +93,7 @@ const history = async (root: Awaited<ReturnType<Harness["root"]>>) => (await roo
 
 describe("pi-narrow on pi-durable", () => {
 	it("forks the durable foreground prefix and removes old reasoning only when the reset takes effect", async () => {
-		const s = await setup({ keepRecentBytes: 80_000 });
+		const s = await setup({ keepRecentTokens: 20_000 });
 		const requests: { messages: Message[]; sessionId?: string; fork?: boolean }[] = [];
 		const pending = Promise.withResolvers<ReturnType<typeof fauxAssistantMessage>>();
 		s.faux.setResponses(Array.from({ length: 12 }, () => (context, options) => {
@@ -120,10 +120,10 @@ describe("pi-narrow on pi-durable", () => {
 			await send(root, "correction");
 			const after = requests.at(-1)!.messages;
 			expect(after.filter(m => m.role === "user").map(m => text(m).slice(0, 10))).toEqual([
-				"anchorxxxx", "Single han", "agedxxxxxx", "currentxxx", "correction",
+				"anchorxxxx", "Single han", "currentxxx", "correction",
 			]);
 			expect(JSON.stringify(after)).not.toContain("signed before reset");
-			expect(after.filter(m => m.role === "assistant").map(text)).toEqual([FILLER, FILLER]);
+			expect(after.filter(m => m.role === "assistant").map(text)).toEqual([FILLER]);
 			expect((await history(root)).some(e => JSON.stringify(e.model ?? []).includes("signed before reset"))).toBe(true);
 		} finally {
 			await harness.close(ctx);
@@ -132,7 +132,7 @@ describe("pi-narrow on pi-durable", () => {
 	});
 
 	it("prepares a synthesis at the soft ceiling and swaps at a later run start with one atomic reset", async () => {
-		const s = await setup({ keepTail: true });
+		const s = await setup({ keepTail: true, keepRecentTokens: 8_000 });
 		let reply = 0;
 		scripted(s, [() => fauxAssistantMessage(`REPLY-${++reply} ${FILLER}`)]);
 

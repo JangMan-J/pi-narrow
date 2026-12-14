@@ -48,7 +48,7 @@ it.each(["narrow", "disabled", "physical"])("handles the native Anthropic first-
 	models.setProvider(anthropicProvider());
 	const target = models.getModel("anthropic", "claude-opus-4-8")!;
 	const narrow = narrowDurable({ target, dbPath: ":memory:", config: {
-		enabled: mode !== "disabled", keepTail: true, softCeilingTokens: 16_000, hardCeilingTokens: 28_000, keepRecentBytes: 20_000,
+		enabled: mode !== "disabled", keepTail: true, softCeilingTokens: 16_000, hardCeilingTokens: 28_000, keepRecentTokens: 8_000,
 	} });
 	const registry = createRegistry();
 	registry.install(narrow.extension);

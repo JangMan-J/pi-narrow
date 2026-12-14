@@ -3,8 +3,6 @@ import {
   type Component,
   decodeKittyPrintable,
   type Focusable,
-  fuzzyFilter,
-  Input,
   isKeyRelease,
   Key,
   matchesKey,
@@ -16,14 +14,13 @@ import {
   SYNTHESIS_STEPS,
   formatBytes,
   formatTokens,
-  HARD_CEILING_STEPS,
   type NarrowConfig,
-  SOFT_CEILING_STEPS,
+  softCeilingSteps,
   SPILL_BYTES_STEPS,
+  SPILL_RETENTION_STEPS,
   type SwapProbe,
   swapErrorPct,
-  TAIL_BYTES_STEPS,
-  type ArtifactMeta,
+  TAIL_TOKEN_STEPS,
 } from "../engine/index.ts";
 import {
   contentWidth,
@@ -37,26 +34,23 @@ import {
   windowStart,
 } from "./frame.ts";
 
-export type WindowTab = "window" | "refs" | "activity" | "synthesis";
+export type WindowTab = "window" | "activity";
 export type WindowControlId =
   | "enabled"
   | "softCeilingTokens"
-  | "hardCeilingTokens"
-  | "keepRecentBytes"
+  | "keepRecentTokens"
   | "synthesisMaxTokens"
   | "spillEnabled"
   | "spillThresholdBytes"
   | "readSpillThresholdBytes"
   | "searchSpillThresholdBytes"
-  | "stageReadSlices"
-  | "forceSwap"
-  | "checkpoints";
+  | "spillRetentionBytes"
+  | "checkpoints"
+  | "forceSwap";
 
 export const WINDOW_TABS: readonly { id: WindowTab; label: string }[] = [
   { id: "window", label: "Window" },
-  { id: "refs", label: "Spilled Refs" },
   { id: "activity", label: "Activity" },
-  { id: "synthesis", label: "Synthesis" },
 ];
 
 export interface WindowTheme {
@@ -78,7 +72,7 @@ export interface WindowInspectorData {
   readonly contextWindow: number;
   readonly softCeilingTokens: number;
   readonly hardCeilingTokens: number;
-  readonly keepRecentBytes: number;
+  readonly keepRecentTokens: number;
   readonly keepTail: boolean;
   readonly epoch: number;
   readonly synthesisMaxTokens: number;
@@ -90,12 +84,11 @@ export interface WindowInspectorData {
   readonly spillThresholdBytes?: number;
   readonly readSpillThresholdBytes?: number;
   readonly searchSpillThresholdBytes?: number;
-  readonly stageReadSlices: boolean;
+  readonly spillRetentionBytes?: number;
   readonly stagedCount: number;
   readonly stagedBytes: number;
   readonly checkpoints?: boolean;
   readonly swapProbe?: SwapProbe;
-  readonly refs: readonly ArtifactMeta[];
   readonly refsTotalCount?: number;
   readonly refsTotalBytes?: number;
 }
@@ -105,15 +98,14 @@ export type WindowConfigPatch = Partial<
     NarrowConfig,
     | "enabled"
     | "softCeilingTokens"
-    | "hardCeilingTokens"
-    | "keepRecentBytes"
+    | "keepRecentTokens"
     | "keepTail"
     | "synthesisMaxTokens"
     | "spillEnabled"
     | "spillThresholdBytes"
     | "readSpillThresholdBytes"
     | "searchSpillThresholdBytes"
-    | "stageReadSlices"
+    | "spillRetentionBytes"
     | "checkpoints"
   >
 >;
@@ -149,7 +141,6 @@ const measure: Measure = {
 };
 
 function printableFromInput(data: string): string | undefined {
-  if (!data) return undefined;
   if (data.startsWith("\x1b[") && data.endsWith("u")) {
     return decodeKittyPrintable(data);
   }
@@ -159,7 +150,6 @@ function printableFromInput(data: string): string | undefined {
 
 export function parseTokenInput(raw: string, allowZero = false): number | undefined {
   const s = raw.trim().replace(/[,\s_]+/g, "").toLowerCase();
-  if (!s) return undefined;
   if (allowZero && (s === "0" || s === "off" || s === "none")) return 0;
   const m = /^(\d+(?:\.\d+)?)(k|m)?$/.exec(s);
   if (!m) return undefined;
@@ -172,18 +162,17 @@ export function parseTokenInput(raw: string, allowZero = false): number | undefi
   return tokens;
 }
 
-export function parseByteInput(raw: string, tail = false): number | undefined {
+export function parseByteInput(raw: string): number | undefined {
   const s = raw.trim().replace(/[,\s_]+/g, "").toLowerCase();
-  if (!s) return undefined;
-  if (tail && ["off", "0", "none"].includes(s)) return 0;
-  const m = /^(\d+(?:\.\d+)?)(k|kib|kb|b)?$/.exec(s);
+  const m = /^(\d+(?:\.\d+)?)(k|kib|kb|b|m|mib)?$/.exec(s);
   if (!m) return undefined;
   const num = Number.parseFloat(m[1]!);
   if (!Number.isFinite(num) || num <= 0) return undefined;
   const unit = m[2];
-  const mult = unit === "k" || unit === "kib" ? 1_024 : unit === "kb" ? 1_000 : 1;
-  const bytes = Math.round(num * mult);
-  if (tail ? bytes < 1 || bytes > 4_000_000 : bytes < 1_024 || bytes > 524_288) return undefined;
+  const bytes = Math.round(
+    num * (unit === "m" || unit === "mib" ? 1024 * 1024 : unit === "k" || unit === "kib" || unit === "kb" ? 1024 : 1),
+  );
+  if (bytes < 1024 || bytes > 1024 * 1024 * 1024) return undefined;
   return bytes;
 }
 
@@ -195,7 +184,8 @@ function compactDraftForTokens(tokens: number): string {
 }
 
 function compactDraftForBytes(bytes: number): string {
-  if (bytes % 1_024 === 0) return `${bytes / 1_024}k`;
+  if (bytes % (1024 * 1024) === 0) return `${bytes / (1024 * 1024)}m`;
+  if (bytes % 1024 === 0) return `${bytes / 1024}k`;
   return String(bytes);
 }
 
@@ -233,23 +223,23 @@ export function formatWindowRows(d: WindowInspectorData): InspectorRow[] {
     search: `${label} ${value}`,
   });
 
-  const tailValue = d.keepTail ? formatBytes(d.keepRecentBytes) : "off";
+  const tailValue = d.keepTail ? formatTokens(d.keepRecentTokens) : "off";
   const spillDefault = d.spillThresholdBytes ?? 6_144;
   const spillRead = d.readSpillThresholdBytes ?? 8_192;
   const spillSearch = d.searchSpillThresholdBytes ?? 4_096;
+  const retention = d.spillRetentionBytes ?? 64 * 1024 * 1024;
   return [
     row("enabled", "toggle", "Sliding window", d.enabled ? `on (${d.targetLabel})` : `off (${d.targetLabel})`),
     row("softCeilingTokens", "number", "Soft cap", formatTokens(d.softCeilingTokens), { rawTokens: d.softCeilingTokens }),
-    row("hardCeilingTokens", "number", "Hard cap", formatTokens(d.hardCeilingTokens), { rawTokens: d.hardCeilingTokens }),
-    row("keepRecentBytes", "bytes", "Tail overlap", tailValue, { rawBytes: d.keepTail ? d.keepRecentBytes : 0 }),
+    row("keepRecentTokens", "number", "Tail overlap", tailValue, { rawTokens: d.keepTail ? d.keepRecentTokens : 0 }),
     row("synthesisMaxTokens", "number", "Synthesis limit", `${d.synthesisMaxTokens} tokens`, { rawTokens: d.synthesisMaxTokens }),
     row("spillEnabled", "toggle", "Spill outputs", d.spillEnabled ? "on" : "off"),
     row("spillThresholdBytes", "bytes", "Spill default", formatBytes(spillDefault), { rawBytes: spillDefault }),
     row("readSpillThresholdBytes", "bytes", "Spill read", formatBytes(spillRead), { rawBytes: spillRead }),
     row("searchSpillThresholdBytes", "bytes", "Spill search", formatBytes(spillSearch), { rawBytes: spillSearch }),
-    row("stageReadSlices", "toggle", "Stage read slices", `${d.stageReadSlices ? "on" : "off"} (${d.stagedCount} · ${formatBytes(d.stagedBytes)})`),
-    row("forceSwap", "action", "Prepare synthesis", d.synthesisNote),
+    row("spillRetentionBytes", "bytes", "Spill retention", formatBytes(retention), { rawBytes: retention }),
     row("checkpoints", "toggle", "Reasoning notes", d.checkpoints ? "on" : "off"),
+    row("forceSwap", "action", "Prepare synthesis", d.synthesisNote),
   ];
 }
 
@@ -267,34 +257,19 @@ export function formatWindowHint(d: WindowInspectorData): string {
   const errPct = d.swapProbe ? swapErrorPct(d.swapProbe) : undefined;
   const probeStr =
     d.swapProbe && errPct !== undefined ? ` · swap ${errPct >= 0 ? "+" : ""}${errPct}%` : "";
-  return `${nowStr} / ${capStr}${pctStr} · epoch ${d.epoch} · ${d.synthesisNote}${probeStr}`;
-}
-
-export function formatRefRows(refs: readonly ArtifactMeta[]): InspectorRow[] {
-  return refs.map((item) => {
-    const ref = item.ref.startsWith("ref:") ? item.ref : `ref:${item.ref}`;
-    const path = item.sourcePath ?? item.label ?? "-";
-    const text = `${ref} · ${item.toolName} · ${path} · ${item.lineCount}L · ${formatBytes(item.byteLen)}`;
-    const detail = `${ref} tool=${item.toolName} path=${path} lines=${item.lineCount} bytes=${item.byteLen}`;
-    return { text, detail, search: `${text} ${detail}` };
-  });
+  return `${nowStr} / ${capStr}${pctStr} · soft ${formatTokens(d.softCeilingTokens)} · hard ${formatTokens(d.hardCeilingTokens)} · epoch ${d.epoch} · ${d.synthesisNote}${probeStr}`;
 }
 
 function tabHeader(tab: WindowTab): { header: string; emptyMessage: string } {
   switch (tab) {
     case "window":
       return { header: "  Setting             Value", emptyMessage: "No window settings." };
-    case "refs":
-      return { header: "  Ref · Tool · Path · Lines · Bytes", emptyMessage: "No spilled refs." };
     case "activity":
       return { header: "  UTC       Activity · newest first", emptyMessage: "No activity on this branch." };
-    case "synthesis":
-      return { header: "  Last completed synthesis · see Activity for adoption", emptyMessage: "No completed synthesis on this branch." };
   }
 }
 
 export class WindowInspectorOverlay implements Component, Focusable {
-  private readonly input: Input;
   private readonly theme: WindowTheme;
   private data: WindowInspectorData;
   private activeTab: WindowTab;
@@ -321,8 +296,6 @@ export class WindowInspectorOverlay implements Component, Focusable {
     this.onForceSwap = options.onForceSwap;
     this.onClose = options.onClose;
     this.onRender = options.onRender;
-    this.input = new Input();
-    this.input.focused = this.activeTab === "refs";
   }
 
   get focused(): boolean {
@@ -331,7 +304,6 @@ export class WindowInspectorOverlay implements Component, Focusable {
 
   set focused(value: boolean) {
     this.isFocused = value;
-    this.input.focused = value && this.activeTab === "refs";
   }
 
   getActiveTab(): WindowTab {
@@ -355,7 +327,6 @@ export class WindowInspectorOverlay implements Component, Focusable {
     this.refreshError = undefined;
     this.activeTab = tab;
     this.selected = 0;
-    this.input.focused = this.isFocused && tab === "refs";
     this.onRender?.();
   }
 
@@ -406,29 +377,31 @@ export class WindowInspectorOverlay implements Component, Focusable {
 
   private commitInlineEdit(ed: NonNullable<WindowInspectorOverlay["editing"]>): boolean {
     if (ed.mode === "number") {
-      const tokens = parseTokenInput(ed.draft);
+      const tokens = parseTokenInput(ed.draft, ed.id === "keepRecentTokens");
       if (tokens === undefined) {
-        this.refreshError = "Enter a token count like 80k or 80000";
+        this.refreshError = ed.id === "keepRecentTokens" ? "Tokens: 30k, 30000, or off" : "Enter a token count like 80k or 80000";
         this.onRender?.();
         return false;
       }
       this.editing = undefined;
       this.refreshError = undefined;
-      void this.applyConfigure({ [ed.id]: tokens });
+      if (ed.id === "keepRecentTokens") {
+        void this.applyConfigure(tokens ? { keepRecentTokens: tokens, keepTail: true } : { keepTail: false });
+      } else {
+        void this.applyConfigure({ [ed.id]: tokens });
+      }
       return true;
     }
 
-    const tail = ed.id === "keepRecentBytes";
-    const bytes = parseByteInput(ed.draft, tail);
+    const bytes = parseByteInput(ed.draft);
     if (bytes === undefined) {
-      this.refreshError = tail ? "Enter UTF-8 bytes, 128k, or off" : "Enter a byte threshold like 6k or 8192 (1k–512k)";
+      this.refreshError = "Enter bytes like 6k, 8192, or 64m";
       this.onRender?.();
       return false;
     }
     this.editing = undefined;
     this.refreshError = undefined;
-    if (tail) void this.applyConfigure(bytes ? { keepRecentBytes: bytes, keepTail: true } : { keepTail: false });
-    else void this.applyConfigure({ [ed.id]: bytes });
+    void this.applyConfigure({ [ed.id]: bytes });
     return true;
   }
 
@@ -508,21 +481,16 @@ export class WindowInspectorOverlay implements Component, Focusable {
     if (current.kind === "toggle") {
       if (current.id === "enabled") void this.applyConfigure({ enabled: !this.data.enabled });
       else if (current.id === "spillEnabled") void this.applyConfigure({ spillEnabled: !this.data.spillEnabled });
-      else if (current.id === "stageReadSlices") void this.applyConfigure({ stageReadSlices: !this.data.stageReadSlices });
       else if (current.id === "checkpoints") void this.applyConfigure({ checkpoints: !this.data.checkpoints });
       return;
     }
     if (current.id === "softCeilingTokens") {
       void this.applyConfigure({
-        softCeilingTokens: stepInList(SOFT_CEILING_STEPS, this.data.softCeilingTokens, delta),
+        softCeilingTokens: stepInList(softCeilingSteps(this.data.contextWindow), this.data.softCeilingTokens, delta),
       });
-    } else if (current.id === "hardCeilingTokens") {
-      void this.applyConfigure({
-        hardCeilingTokens: stepInList(HARD_CEILING_STEPS, this.data.hardCeilingTokens, delta),
-      });
-    } else if (current.id === "keepRecentBytes") {
-      const next = stepInList(TAIL_BYTES_STEPS, this.data.keepRecentBytes, delta);
-      void this.applyConfigure({ keepRecentBytes: next, keepTail: true });
+    } else if (current.id === "keepRecentTokens") {
+      const next = stepInList(TAIL_TOKEN_STEPS, this.data.keepRecentTokens, delta);
+      void this.applyConfigure({ keepRecentTokens: next, keepTail: true });
     } else if (current.id === "spillThresholdBytes") {
       void this.applyConfigure({
         spillThresholdBytes: stepInList(SPILL_BYTES_STEPS, this.data.spillThresholdBytes ?? 6_144, delta),
@@ -535,6 +503,10 @@ export class WindowInspectorOverlay implements Component, Focusable {
       void this.applyConfigure({
         searchSpillThresholdBytes: stepInList(SPILL_BYTES_STEPS, this.data.searchSpillThresholdBytes ?? 4_096, delta),
       });
+    } else if (current.id === "spillRetentionBytes") {
+      void this.applyConfigure({
+        spillRetentionBytes: stepInList(SPILL_RETENTION_STEPS, this.data.spillRetentionBytes ?? 64 * 1024 * 1024, delta),
+      });
     } else if (current.id === "synthesisMaxTokens") {
       void this.applyConfigure({ synthesisMaxTokens: stepInList(SYNTHESIS_STEPS, this.data.synthesisMaxTokens, delta) });
     }
@@ -545,7 +517,6 @@ export class WindowInspectorOverlay implements Component, Focusable {
     if (current.kind === "toggle") {
       if (current.id === "enabled") void this.applyConfigure({ enabled: !this.data.enabled });
       else if (current.id === "spillEnabled") void this.applyConfigure({ spillEnabled: !this.data.spillEnabled });
-      else if (current.id === "stageReadSlices") void this.applyConfigure({ stageReadSlices: !this.data.stageReadSlices });
       else if (current.id === "checkpoints") void this.applyConfigure({ checkpoints: !this.data.checkpoints });
       return;
     }
@@ -628,12 +599,11 @@ export class WindowInspectorOverlay implements Component, Focusable {
       return;
     }
 
-    const filtering = this.activeTab === "refs" && this.input.getValue() !== "";
-    if (!filtering && matchesKey(data, Key.left)) {
+    if (matchesKey(data, Key.left)) {
       this.stepTab(-1);
       return;
     }
-    if (!filtering && matchesKey(data, Key.right)) {
+    if (matchesKey(data, Key.right)) {
       this.stepTab(1);
       return;
     }
@@ -653,11 +623,6 @@ export class WindowInspectorOverlay implements Component, Focusable {
       this.moveSelection(1, true);
       return;
     }
-    if (this.activeTab !== "refs") return;
-    const before = this.input.getValue();
-    this.input.handleInput(data);
-    if (this.input.getValue() !== before) this.selected = 0;
-    this.onRender?.();
   }
 
   private renderInlineDraft(draft: string, cursor: number): string {
@@ -692,30 +657,22 @@ export class WindowInspectorOverlay implements Component, Focusable {
       measure,
     );
 
-    const inputWidth = Math.max(10, width - 2);
-    const inputLine =
-      this.activeTab === "refs"
-        ? `  ${this.input.render(inputWidth - 2)[0] ?? ""}`
-        : undefined;
-
     this.textWidth = Math.max(1, width - 2);
     const { header, emptyMessage } = tabHeader(this.activeTab);
     const filtered = this.filteredRows();
     const total = filtered.length;
     const selected = total > 0 ? Math.max(0, Math.min(this.selected, total - 1)) : 0;
     const rowsCount = this.activeTab === "window" ? Math.min(FRAME_ROWS, Math.max(4, total)) : FRAME_ROWS;
-    const totalRefs = this.data.refsTotalCount ?? this.data.refs.length;
+    const totalRefs = this.data.refsTotalCount ?? 0;
     const totalBytes = this.data.refsTotalBytes;
 
     let rows: string[];
     let status: string;
     if (total === 0) {
-      const tabLabel = WINDOW_TABS.find((t) => t.id === this.activeTab)?.label.toLowerCase() ?? "items";
-      const empty = this.activeTab === "refs" && this.input.getValue().trim() ? `No matching ${tabLabel}.` : emptyMessage;
-      rows = [`  ${this.theme.fg("dim", empty)}`];
+      rows = [`  ${this.theme.fg("dim", emptyMessage)}`];
       status = this.refreshError
         ? this.theme.fg("error", `(0/0) Refresh failed: ${this.refreshError}`)
-        : this.theme.fg("muted", `(0/0) ${empty}`);
+        : this.theme.fg("muted", `(0/0) ${emptyMessage}`);
     } else if (this.activeTab === "window") {
       const start = windowStart(selected, total, rowsCount);
       rows = filtered.slice(start, start + rowsCount).map((row, offset) => {
@@ -732,8 +689,9 @@ export class WindowInspectorOverlay implements Component, Focusable {
       if (this.refreshError) {
         status = this.theme.fg("error", this.refreshError);
       } else if (this.editing) {
-        const example = this.editing.mode === "number" ? "Tokens: 8192 or 80k"
-          : this.editing.id === "keepRecentBytes" ? "UTF-8 bytes: 128k or off" : "Bytes: 4k, 8k, 16384";
+        const example = this.editing.mode === "number"
+          ? this.editing.id === "keepRecentTokens" ? "Tokens: 30k or off" : "Tokens: 8192 or 80k"
+          : "Bytes: 4k, 8k, 64m";
         status = this.theme.fg("muted", `${example} · Enter save · Esc cancel`);
       } else {
         status = this.theme.fg("dim", `(${selected + 1}/${total}) ${formatWindowHint(this.data)}`);
@@ -748,8 +706,7 @@ export class WindowInspectorOverlay implements Component, Focusable {
         return `  ${row.text}`;
       });
       const current = filtered[selected]!;
-      const savedNote = this.activeTab === "refs" && totalRefs > this.data.refs.length ? ` of ${totalRefs} saved` : "";
-      const pos = `(${selected + 1}/${total}${savedNote})`;
+      const pos = `(${selected + 1}/${total})`;
       status = this.refreshError
         ? this.theme.fg("error", `${pos} Refresh failed: ${this.refreshError}`)
         : `${this.theme.fg("accent", pos)} ${this.theme.fg("muted", current.detail)}`;
@@ -775,7 +732,6 @@ export class WindowInspectorOverlay implements Component, Focusable {
         title: "Window Inspector",
         badge,
         tabs,
-        ...(inputLine !== undefined ? { input: inputLine } : {}),
         header: this.theme.fg("muted", header),
         rows,
         rowsCount,
@@ -789,9 +745,7 @@ export class WindowInspectorOverlay implements Component, Focusable {
     );
   }
 
-  invalidate(): void {
-    this.input.invalidate();
-  }
+  invalidate(): void {}
 
   dispose(): void {
     this.disposed = true;
@@ -801,8 +755,6 @@ export class WindowInspectorOverlay implements Component, Focusable {
     switch (this.activeTab) {
       case "window":
         return formatWindowRows(this.data);
-      case "refs":
-        return formatRefRows(this.data.refs);
       case "activity":
         return (this.data.activity ?? []).flatMap(event => {
           const stamp = event.slice(0, 10);
@@ -812,17 +764,11 @@ export class WindowInspectorOverlay implements Component, Focusable {
             detail: "", search: "",
           }));
         });
-      case "synthesis":
-        return this.data.document
-          ? wrapTextWithAnsi(this.data.document, this.textWidth)
-              .map(text => ({ text, detail: this.data.synthesisNote, search: "" }))
-          : [];
     }
   }
 
   private filteredRows(): InspectorRow[] {
-    if (this.activeTab !== "refs") return this.rawRows();
-    return fuzzyFilter(this.rawRows(), this.input.getValue(), (row) => row.search);
+    return this.rawRows();
   }
 
   private stepTab(delta: 1 | -1): void {

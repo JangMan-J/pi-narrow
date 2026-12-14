@@ -22,6 +22,8 @@ export interface SpillInput {
 	store: () => NarrowArtifactStore;
 	stage: EphemeralSliceStage;
 	model?: { api: string; reasoning?: boolean };
+	/** Refs cited by the active branch; never pruned by retention. */
+	protect?: ReadonlySet<string>;
 }
 
 const PREFIX_BOUND_REASONING_APIS: ReadonlySet<string> = new Set([
@@ -62,11 +64,12 @@ export function spillToolOutput(i: SpillInput): SpillOutput | undefined {
 		toolName: i.toolName,
 		...(isRead && path ? { sourcePath: path, ...(i.cwd ? { cwd: i.cwd } : {}) } : {}),
 	});
-	const canStage = i.config.stageReadSlices && supportsEphemeralStaging(i.model);
+	const canStage = supportsEphemeralStaging(i.model);
 	const staged =
 		isRead && !i.isError && canStage && path
 			? i.stage.stage({ path, ...(i.cwd ? { cwd: i.cwd } : {}), ref: meta.ref, text: i.rawText })
 			: false;
+	i.store().prune(i.config.spillRetentionBytes, i.protect);
 	const previewText = buildMechanicalPreview({
 		toolName: i.toolName,
 		rawText: i.rawText,

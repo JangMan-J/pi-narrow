@@ -12,9 +12,10 @@ export interface NarrowConfig {
   /** Whether /narrow active-model virtualization and window management are enabled. */
   enabled: boolean;
   softCeilingTokens: number;
-  hardCeilingTokens: number;
-  /** UTF-8 bytes of whole exchanges overlapping the synthesis snapshot. */
-  keepRecentBytes: number;
+  /** Optional explicit hard ceiling; when absent it is derived from soft and the live model window. */
+  hardCeilingTokens?: number;
+  /** Token budget of whole exchanges overlapping the synthesis snapshot. */
+  keepRecentTokens: number;
   keepTail: boolean;
   /** Output budget, including reasoning on models that count it. */
   synthesisMaxTokens: number;
@@ -26,8 +27,8 @@ export interface NarrowConfig {
   readSpillThresholdBytes: number;
   /** Byte threshold for search / directory tools (grep, find, ls — default: 4096). */
   searchSpillThresholdBytes: number;
-  /** Stage verbatim code reads onto ModelRoute.ephemeralTail for 1–2 turns until edited. */
-  stageReadSlices: boolean;
+  /** Byte ceiling for the spilled-artifact store; oldest uncited artifacts prune past it. */
+  spillRetentionBytes: number;
   /** Maximum total bytes staged in ephemeralTail at once (default: 49_152). */
   maxStageBytes: number;
   /** Turns an un-edited read slice remains in ephemeralTail (default: 2). */
@@ -40,7 +41,11 @@ export interface NarrowConfig {
 
 export type ConfigInput = Partial<Omit<NarrowConfig, "version">> & {
   version?: 1 | 2;
+  /** Legacy byte overlap; converted to tokens at four bytes per token. */
+  keepRecentBytes?: number;
   keepRecentTokens?: number;
+  /** Legacy independent hard ceiling; hard is now derived from soft and the model window. */
+  hardCeilingTokens?: number;
   batonMaxTokens?: number;
   batonModel?: string;
   batonThinkingLevel?: string;
@@ -50,25 +55,50 @@ export const DEFAULT_CONFIG: NarrowConfig = {
   version: 2,
   enabled: true,
   softCeilingTokens: 136_000,
-  keepRecentBytes: 120_000,
-  hardCeilingTokens: 180_000,
+  keepRecentTokens: 30_000,
   keepTail: true,
   synthesisMaxTokens: 8_192,
   spillEnabled: true,
   spillThresholdBytes: 6_144,
   readSpillThresholdBytes: 8_192,
   searchSpillThresholdBytes: 4_096,
-  stageReadSlices: true,
+  spillRetentionBytes: 64 * 1024 * 1024,
   maxStageBytes: 49_152,
   sliceTtlTurns: 2,
-  checkpoints: false,
+  checkpoints: true,
 };
 
-export const SOFT_CEILING_STEPS = [64_000, 80_000, 96_000, 112_000, 136_000, 160_000, 192_000, 224_000, 256_000, 350_000, 500_000] as const;
-export const TAIL_BYTES_STEPS = [16_384, 32_768, 65_536, 120_000, 131_072, 262_144, 524_288, 1_048_576] as const;
+/** Soft ladder spans this fraction of the model window, lowest to highest. */
+const SOFT_MIN_FRACTION = 0.05;
+const SOFT_MAX_FRACTION = 0.7;
+const SOFT_STEP_COUNT = 9;
+/** Hard/soft multiplier at the lowest and highest soft step; quadratic decay between. */
+const HARD_RATIO_LOW = 1.25;
+const HARD_RATIO_HIGH = 1.1;
+
+export const TAIL_TOKEN_STEPS = [4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 256_000] as const;
 export const SYNTHESIS_STEPS = [1_024, 2_048, 4_096, 8_192, 16_384, 32_768] as const;
-export const HARD_CEILING_STEPS = [112_000, 148_000, 164_000, 180_000, 210_000, 256_000, 320_000, 450_000, 650_000] as const;
 export const SPILL_BYTES_STEPS = [2_048, 4_096, 6_144, 8_192, 12_288, 16_384, 32_768, 65_536] as const;
+export const SPILL_RETENTION_STEPS = [8, 16, 32, 64, 128, 256].map((m) => m * 1024 * 1024) as readonly number[];
+
+/** Geometric soft-ceiling ladder scaled to the live model window: 0.05×ctx up to 0.70×ctx. */
+export function softCeilingSteps(contextWindow: number): number[] {
+  const ctx = contextWindow > 0 ? contextWindow : 1_000_000;
+  const lo = ctx * SOFT_MIN_FRACTION;
+  const hi = ctx * SOFT_MAX_FRACTION;
+  const ratio = (hi / lo) ** (1 / (SOFT_STEP_COUNT - 1));
+  return Array.from({ length: SOFT_STEP_COUNT }, (_, i) => Math.round((lo * ratio ** i) / 1000) * 1000);
+}
+
+/** Hard/soft multiplier: quadratic decay from 1.25 at the lowest soft step to 1.1 at the highest. */
+export function hardRatioFor(softTokens: number, contextWindow: number): number {
+  const steps = softCeilingSteps(contextWindow);
+  const lo = steps[0]!;
+  const hi = steps[steps.length - 1]!;
+  const t = hi > lo ? Math.max(0, Math.min(1, (softTokens - lo) / (hi - lo))) : 0;
+  const decay = (1 - t) ** 2;
+  return HARD_RATIO_HIGH + (HARD_RATIO_LOW - HARD_RATIO_HIGH) * decay;
+}
 
 export function defaultAgentDir(env: Record<string, string | undefined> = process.env): string {
   const configured = env.PI_CODING_AGENT_DIR?.trim();
@@ -96,13 +126,11 @@ function clampInt(value: unknown, fallback: number, min: number, max: number): n
 export function normalizeConfig(raw: ConfigInput | undefined): NarrowConfig {
   const src = raw ?? {};
   const softCeilingTokens = clampInt(src.softCeilingTokens, DEFAULT_CONFIG.softCeilingTokens, 16_000, 900_000);
-  // V1 estimated four characters per token. Convert once, on the next settings save.
-  const legacyBytes = typeof src.keepRecentTokens === "number" ? src.keepRecentTokens * 4 : undefined;
-  const keepRecentBytes = clampInt(src.keepRecentBytes ?? legacyBytes, DEFAULT_CONFIG.keepRecentBytes, 0, 4_000_000);
-  const hardCeilingTokens = Math.max(
-    softCeilingTokens + 12_000,
-    clampInt(src.hardCeilingTokens, DEFAULT_CONFIG.hardCeilingTokens, 28_000, 980_000),
-  );
+  const hardCeilingTokens = typeof src.hardCeilingTokens === "number" && Number.isFinite(src.hardCeilingTokens)
+    ? Math.max(Math.ceil(softCeilingTokens * HARD_RATIO_HIGH), Math.round(src.hardCeilingTokens))
+    : undefined;
+  const legacyTokens = typeof src.keepRecentBytes === "number" ? Math.round(src.keepRecentBytes / 4) : undefined;
+  const keepRecentTokens = clampInt(src.keepRecentTokens ?? legacyTokens, DEFAULT_CONFIG.keepRecentTokens, 0, 1_000_000);
   const lastTarget =
     src.lastTarget &&
     typeof src.lastTarget.provider === "string" &&
@@ -116,8 +144,8 @@ export function normalizeConfig(raw: ConfigInput | undefined): NarrowConfig {
     version: 2,
     enabled: typeof src.enabled === "boolean" ? src.enabled : DEFAULT_CONFIG.enabled,
     softCeilingTokens,
-    keepRecentBytes,
-    hardCeilingTokens,
+    ...(hardCeilingTokens !== undefined ? { hardCeilingTokens } : {}),
+    keepRecentTokens,
     keepTail: typeof src.keepTail === "boolean" ? src.keepTail : DEFAULT_CONFIG.keepTail,
     synthesisMaxTokens: clampInt(
       src.synthesisMaxTokens ?? (src.batonMaxTokens === 1_200 ? undefined : src.batonMaxTokens),
@@ -137,7 +165,7 @@ export function normalizeConfig(raw: ConfigInput | undefined): NarrowConfig {
       1_024,
       524_288,
     ),
-    stageReadSlices: typeof src.stageReadSlices === "boolean" ? src.stageReadSlices : DEFAULT_CONFIG.stageReadSlices,
+    spillRetentionBytes: clampInt(src.spillRetentionBytes, DEFAULT_CONFIG.spillRetentionBytes, 1024 * 1024, 1024 * 1024 * 1024),
     maxStageBytes: clampInt(src.maxStageBytes, DEFAULT_CONFIG.maxStageBytes, 4_096, 262_144),
     sliceTtlTurns: clampInt(src.sliceTtlTurns, DEFAULT_CONFIG.sliceTtlTurns, 1, 8),
     checkpoints: typeof src.checkpoints === "boolean" ? src.checkpoints : DEFAULT_CONFIG.checkpoints,
@@ -207,21 +235,19 @@ export function formatTokens(tokens: number): string {
 
 export function formatBytes(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
-  if (bytes >= 1024) {
-    const kib = bytes / 1024;
-    return Number.isInteger(kib) ? `${kib} KiB` : `${kib.toFixed(1)} KiB`;
-  }
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
   return `${bytes} B`;
 }
 
-/** Scale soft/hard ceilings safely when the active physical model has a smaller context window (e.g. 128k). */
+/** Soft clamped to 70% of the live window; hard derived from soft by the quadratic-decay multiplier. */
 export function effectiveWindowBounds(
   config: NarrowConfig,
   physicalContextWindow: number | undefined,
 ): { softCeilingTokens: number; hardCeilingTokens: number } {
-  const limit = physicalContextWindow && physicalContextWindow > 0 ? physicalContextWindow : Infinity;
+  const ctx = physicalContextWindow && physicalContextWindow > 0 ? physicalContextWindow : 1_000_000;
+  const soft = Math.min(config.softCeilingTokens, Math.floor(ctx * SOFT_MAX_FRACTION));
   return {
-    softCeilingTokens: Math.min(config.softCeilingTokens, Math.floor(limit * 0.70)),
-    hardCeilingTokens: Math.min(config.hardCeilingTokens, Math.floor(limit * 0.82)),
+    softCeilingTokens: soft,
+    hardCeilingTokens: Math.min(config.hardCeilingTokens ?? Math.round(soft * hardRatioFor(soft, ctx)), Math.floor(ctx * 0.82)),
   };
 }
