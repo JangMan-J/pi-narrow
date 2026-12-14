@@ -165,6 +165,13 @@ it("sends the same prefix on the fork, then recalls a spill from the compacted s
 	expect(contentText(foreground[5]!.at(-1)!.content)).toContain(marker);
 	expect(JSON.stringify(session.sessionManager.getBranch())).not.toContain("Write the handoff");
 	expect(session.sessionManager.getBranch().filter(e => e.type === "compaction")).toHaveLength(1);
+	const events = session.sessionManager.getBranch().filter(e => e.type === "custom" && e.customType === "pi-narrow.activity");
+	expect(events.map(e => e.type === "custom" && (e.data as { kind: string }).kind))
+		.toEqual(["started", "ready", "adopted", "measured"]);
+	const projection = session.sessionManager.buildSessionProjection();
+	expect(projection.entries.filter(e => events.includes(e.sourceEntry)).flatMap(e => e.messages)).toEqual([]);
+	expect(JSON.stringify([...foreground, ...forks])).not.toContain("pi-narrow.activity");
+	expect(JSON.stringify(foreground)).not.toMatch(/Synthesis started|Window replaced|awaiting boundary/i);
 });
 
 it("keeps the native Anthropic system and cache settings on the isolated fork", async () => {

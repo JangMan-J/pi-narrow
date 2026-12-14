@@ -1,3 +1,4 @@
+import { visibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, it, vi } from "vitest";
 import {
   parseTokenInput,
@@ -62,6 +63,35 @@ describe("parseTokenInput", () => {
 });
 
 describe("WindowInspectorOverlay", () => {
+  it("shows recent activity, costs and the full wrapped document, independent of the refs filter", () => {
+    const overlay = new WindowInspectorOverlay({
+      data: sampleData({ activity: ["12:34:56  Emergency fallback"], costs: "2 requests · ~$0.12",
+        document: "Verified startup " + "word ".repeat(240) + "final instruction" }),
+      initialTab: "refs",
+    });
+    overlay.handleInput("x");
+    overlay.handleInput("\t");
+    expect(overlay.getActiveTab()).toBe("activity");
+    const history = overlay.render(80).join("\n");
+    expect(history).toContain("Emergency fallback");
+    expect(history).toContain("$0.12");
+    overlay.handleInput("\t");
+    expect(overlay.render(80).join("\n")).toContain("Verified startup");
+    for (let i = 0; i < 3; i++) overlay.handleInput("\x1b[6~");
+    expect(overlay.render(80).join("\n")).toContain("final instruction");
+  });
+
+  it.each([80, 120])("aligns wrapped activity at %i columns", (width) => {
+    const overlay = new WindowInspectorOverlay({
+      data: sampleData({ activity: ["12:34:56  Window replaced\nOverlapping 界 " + "word ".repeat(45)] }),
+      initialTab: "activity",
+    });
+    const lines = overlay.render(width);
+    for (const line of lines) expect(visibleWidth(line)).toBe(width);
+    expect(lines[5].indexOf("Overlapping")).toBe(lines[4].indexOf("Window"));
+    expect(lines[6].indexOf("word")).toBe(lines[4].indexOf("Window"));
+  });
+
   it("renders the shared frame with title, badge, tabs, controls, status, and keys", () => {
     const overlay = new WindowInspectorOverlay({ data: sampleData(), theme: plainWindowTheme });
     const lines = overlay.render(100);

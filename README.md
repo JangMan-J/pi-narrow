@@ -81,7 +81,28 @@ Install the npm release in the fork with `pi install npm:@jangmanj/pi-narrow`. F
 /narrow spill on|off       /narrow stage on|off
 /narrow swap               prepare now; adopt at a later turn boundary
 /window                    inspector and controls; /window refs lists stored artifacts
+/window activity           current branch’s timeline, token totals and estimated synthesis cost
+/window synthesis          last completed handoff, even if Narrow later discarded it
 ```
+
+### Reading the window
+
+The footer shows **current / soft / hard** input tokens. For example, `Narrow 163k/160k/210k · ⠹ synthesizing 34s`
+means the foreground is still using the original window. The spinner stops when the request finishes.
+`ready` means the document is waiting for a turn boundary. `epoch 3` means the third replacement has landed.
+`paused` means Narrow is configured but isn't routing the current model.
+
+Transcript notices distinguish a completed request from a replacement. A replacement shows projected input
+(`~`), retained bytes, exchanges and spill references. The next successful response supplies the measured
+input. Both percentages compare with the last reported input before the swap, so new messages can affect
+the result. If Narrow discards a document, holds the window or uses the emergency fallback, the notice
+explains why.
+
+In `/window`, use Tab to switch views, ↑/↓ or PgUp/PgDn to scroll and Ctrl+R to refresh. Activity uses UTC
+and lists recent events first. Costs sum the branch’s recorded synthesis usage, not foreground requests
+or calls that returned no usage. Pi stores notices and completed documents as custom session entries.
+They survive a restart without adding messages to the prompt. Only an adopted summary enters model context.
+Older sessions can show an adopted handoff and recorded usage, but not reasons that weren’t logged.
 
 ### pi-durable
 

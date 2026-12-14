@@ -5,6 +5,8 @@ import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, ProjectedSessionEntry } from "@earendil-works/pi-coding-agent";
 import { convertToLlm, estimateTokens } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { ACTIVITY, activityOf, adoption, readActivity, renderActivity, savings, type Activity, type WindowProbe } from "./src/tui/activity.ts";
+import { NarrowStatus } from "./src/tui/status.ts";
 import {
 	openWindowInspector,
 	parseByteInput,
@@ -31,7 +33,6 @@ import {
 	recordToolResult,
 	saveConfig,
 	swapErrorPct,
-	type SwapProbe,
 	spillToolOutput,
 	SynthesisWindow,
 } from "./src/engine/index.ts";
@@ -57,8 +58,23 @@ export default function piNarrow(pi: ExtensionAPI) {
 	let ledger: MechanicalLedger = createEmptyLedger();
 	const stage = new EphemeralSliceStage({ maxTotalBytes: config.maxStageBytes, ttlTurns: config.sliceTtlTurns });
 	let store: NarrowArtifactStore | undefined;
-	const synthesis = new SynthesisWindow();
-	let swapProbe: SwapProbe | undefined;
+	const footer = new NarrowStatus();
+	let refreshInspector: (() => void) | undefined;
+	pi.registerEntryRenderer(ACTIVITY, renderActivity);
+	const record = (event: Activity) => {
+		try {
+			pi.appendEntry(ACTIVITY, event);
+		} catch {
+			// A failed notice should not invalidate a usable document.
+		}
+	};
+	const synthesis = new SynthesisWindow(event => {
+		footer.setPhase(event.kind);
+		record(event);
+		if (event.kind === "ready" || event.kind === "failed") refreshInspector?.();
+	});
+	const cancelSynthesis = (reason: string) => synthesis.cancel(synthesis.busy ? reason : undefined);
+	let swapProbe: WindowProbe | undefined;
 	let registeredFingerprint: string | undefined;
 
 	const openStore = () => (store ??= new NarrowArtifactStore(defaultArtifactsDbPath()));
@@ -73,6 +89,22 @@ export default function piNarrow(pi: ExtensionAPI) {
 		const t = config.lastTarget;
 		const model = t && ctx.modelRegistry.find(t.provider, t.id);
 		return model?.api === VIRTUAL_API ? undefined : model;
+	};
+
+	const bounds = (ctx: ExtensionContext) => effectiveWindowBounds(config, resolveTarget(ctx)?.contextWindow);
+	const monitor = (ctx: ExtensionContext, tokens?: number, selected = isNarrowSelected(ctx)) => {
+		if (!ctx.hasUI || !config.enabled || !config.lastTarget) return footer.close();
+		const target = resolveTarget(ctx);
+		if (!selected || !target) return footer.update(ctx.ui, "", "paused");
+		const { softCeilingTokens, hardCeilingTokens } = effectiveWindowBounds(config, target.contextWindow);
+		const pending = swapProbe && swapProbe.actual === undefined ? swapProbe : undefined;
+		const current = tokens ?? ctx.getContextUsage()?.tokens;
+		const now = pending ? `~${formatTokens(pending.estimated)}` : current != null ? formatTokens(current) : "?";
+		const caps = `${now}/${formatTokens(softCeilingTokens)}/${formatTokens(hardCeilingTokens)}`;
+		if (synthesis.busy || (!pending && footer.holding && tokens !== undefined && tokens >= softCeilingTokens)) {
+			return footer.update(ctx.ui, caps);
+		}
+		footer.update(ctx.ui, caps, pending?.fallback ? "fallback" : ledger.epoch ? `epoch ${ledger.epoch}` : "monitoring");
 	};
 
 	// ── virtual model registration ───────────────────────────────────────────
@@ -125,7 +157,11 @@ export default function piNarrow(pi: ExtensionAPI) {
 	};
 	const restoreLedger = (ctx: ExtensionContext) => {
 		ledger = createEmptyLedger();
+		swapProbe = undefined;
 		for (const e of ctx.sessionManager.getBranch()) {
+			if (e.type === "compaction") swapProbe = undefined;
+			const event = activityOf(e);
+			if (event?.kind === "adopted" || event?.kind === "measured") swapProbe = event.probe;
 			if (e.type === "custom" && e.customType === LEDGER_ENTRY && e.data) ledger = e.data as MechanicalLedger;
 		}
 		restoredLedgerJson = JSON.stringify(ledger);
@@ -135,8 +171,7 @@ export default function piNarrow(pi: ExtensionAPI) {
 		config = loadConfig(configPath);
 		stage.configure({ maxTotalBytes: config.maxStageBytes, ttlTurns: config.sliceTtlTurns });
 		stage.clear();
-		synthesis.cancel();
-		swapProbe = undefined;
+		cancelSynthesis("session changed");
 		restoreLedger(ctx);
 		const target = resolveTarget(ctx);
 		if (config.enabled) {
@@ -153,32 +188,43 @@ export default function piNarrow(pi: ExtensionAPI) {
 				const vm = ctx.modelRegistry.find(VIRTUAL_PROVIDER, VIRTUAL_ID);
 				if (vm) await pi.setModel(vm);
 			}
+			if (ctx.hasUI && config.lastTarget && hasConversation && !isNarrowSelected(ctx)) {
+				ctx.ui.notify("Narrow inactive — another model is selected. /window on activates Narrow.", "warning");
+			}
 		} else {
 			unregister();
 		}
+		monitor(ctx);
 	});
-	pi.on("session_shutdown", async () => {
-		synthesis.cancel();
+	pi.on("session_shutdown", async event => {
+		cancelSynthesis(`session ${event.reason}`);
+		footer.close();
 		persistLedger();
 		store?.close();
 		store = undefined;
 	});
 	pi.on("session_tree", (_e, ctx) => {
-		synthesis.cancel();
+		cancelSynthesis("branch changed");
 		stage.clear();
-		swapProbe = undefined;
 		restoreLedger(ctx);
+		monitor(ctx);
 	});
-	pi.on("session_compact", () => {
-		synthesis.cancel();
+	pi.on("session_compact", (_event, ctx) => {
+		cancelSynthesis("another compaction changed the window");
 		stage.clear();
 		swapProbe = undefined;
+		monitor(ctx);
 	});
-	pi.on("model_select", event => {
-		if (event.model.provider !== VIRTUAL_PROVIDER || event.model.id !== VIRTUAL_ID) {
-			synthesis.cancel();
+	pi.on("model_select", (event, ctx) => {
+		const selected = event.model.provider === VIRTUAL_PROVIDER && event.model.id === VIRTUAL_ID;
+		if (!selected) {
+			cancelSynthesis("model changed");
 			stage.clear();
+			if (config.enabled && event.previousModel?.provider === VIRTUAL_PROVIDER) {
+				record({ kind: "inactive", reason: `${event.model.provider}/${event.model.id} selected instead of Narrow` });
+			}
 		}
+		monitor(ctx, undefined, selected);
 	});
 
 	// Consume the slice on a successful reply, before its tools can stage new reads.
@@ -248,8 +294,6 @@ export default function piNarrow(pi: ExtensionAPI) {
 	});
 
 	// ── sliding window ───────────────────────────────────────────────────────
-	const bounds = (ctx: ExtensionContext) => effectiveWindowBounds(config, resolveTarget(ctx)?.contextWindow);
-
 	const boundary = (
 		ctx: ExtensionContext, projected: ProjectedSessionEntry[], messages: Message[], tokens: number,
 		active: boolean, prepareOnly = false,
@@ -262,7 +306,7 @@ export default function piNarrow(pi: ExtensionAPI) {
 			head: sourceEntry.type === "compaction",
 			messages: convertToLlm(messages),
 		})).filter(e => e.messages.length > 0);
-		return synthesis.boundary({
+		const swap = synthesis.boundary({
 			config, model, entries, messages, tokens, active, ledger,
 			previous: head?.type === "compaction" ? head.summary : undefined,
 			thinkingLevel: ctx.routedModel?.thinkingLevel ?? ctx.thinkingLevel,
@@ -277,6 +321,7 @@ export default function piNarrow(pi: ExtensionAPI) {
 				kind: "baton", provider: model.provider, model: model.id, usage, note: `synthesis ${ms}ms`,
 			}),
 		}, prepareOnly);
+		if (swap) return { swap, entries };
 	};
 
 	pi.on("turn_end", (event, ctx) => {
@@ -287,20 +332,28 @@ export default function piNarrow(pi: ExtensionAPI) {
 		const tokens = msg.usage.input + msg.usage.cacheRead + msg.usage.cacheWrite;
 		if (tokens <= 0) return;
 		if (swapProbe && swapProbe.actual === undefined && swapProbe.epoch === ledger.epoch) {
-			swapProbe = { ...swapProbe, actual: tokens };
+			const measured = { ...swapProbe, actual: tokens };
+			swapProbe = measured;
+			record({ kind: "measured", probe: measured });
 		}
+		monitor(ctx, tokens);
 		if (tokens < bounds(ctx).softCeilingTokens && !synthesis.busy) return;
 		const active = msg.stopReason === "toolUse" || event.toolResults.length > 0 || event.continue;
-		const swap = boundary(ctx, event.context.contextEntries, event.context.llmMessages, tokens, active);
-		if (!swap) return;
+		const result = boundary(ctx, event.context.contextEntries, event.context.llmMessages, tokens, active);
+		if (!result) return;
 
+		const { swap, entries } = result;
 		const epoch = ledger.epoch + 1;
 		ledger = { ...ledger, epoch };
-		swapProbe = { epoch, estimated: swap.estimated };
+		swapProbe = { epoch, before: tokens, estimated: swap.estimated, fallback: swap.fallback };
 		persistLedger();
+		monitor(ctx, tokens);
+		// Commit the adoption notice alongside the compaction, not when the fork returns.
 		return { entries: [{
 			type: "compaction" as const, summary: swap.summary,
 			firstKeptEntryId: swap.firstKeptId, details: { narrow: true, epoch },
+		}, {
+			type: "custom" as const, customType: ACTIVITY, data: adoption(swap, swapProbe, entries),
 		}] };
 	});
 
@@ -322,35 +375,40 @@ export default function piNarrow(pi: ExtensionAPI) {
 			`narrow ${isNarrowSelected(ctx) && config.enabled ? "ON" : "off"} • target ${target}`,
 			`window  soft ${formatTokens(b.softCeilingTokens)} • hard ${formatTokens(b.hardCeilingTokens)} • tail ${config.keepTail ? formatBytes(config.keepRecentBytes) : "off"} • now ${nowText}`,
 			...(swapProbe ? [`swap    epoch ${swapProbe.epoch}: predicted ${formatTokens(swapProbe.estimated)} → ${swapProbe.actual !== undefined ? `actual ${formatTokens(swapProbe.actual)} (${swapErrorPct(swapProbe)! >= 0 ? "+" : ""}${swapErrorPct(swapProbe)}% error)` : "awaiting first response"}`] : []),
+			...(swapProbe ? [`savings predicted ${savings(swapProbe.before, swapProbe.estimated)}` +
+				(swapProbe.actual !== undefined ? ` • actual ${savings(swapProbe.before, swapProbe.actual)}` : "")] : []),
 			`synthesis   same model • ${config.synthesisMaxTokens} output tokens • ${synthesis.note} • epoch ${ledger.epoch}`,
+			`usage   ${readActivity(ctx.sessionManager.getBranch()).costs}`,
 			`spill   ${config.spillEnabled ? "on" : "off"} • default ${formatBytes(config.spillThresholdBytes)} • read ${formatBytes(config.readSpillThresholdBytes)} • search ${formatBytes(config.searchSpillThresholdBytes)} • ${refStats.count} refs (${formatBytes(refStats.totalBytes)}) saved`,
 			`stage   ${config.stageReadSlices ? "on" : "off"} • ${stage.list().length} slice(s) ${formatBytes(stage.totalBytes())}`,
 		].join("\n");
 	};
 
-	const update = (patch: Partial<NarrowConfig>) => {
-		synthesis.cancel();
+	const update = (ctx: ExtensionContext, patch: Partial<NarrowConfig>) => {
+		cancelSynthesis(patch.enabled === false ? "Narrow switched off" : "settings changed");
 		config = { ...config, ...patch };
 		saveConfig(configPath, config);
 		config = loadConfig(configPath);
 		stage.configure({ maxTotalBytes: config.maxStageBytes, ttlTurns: config.sliceTtlTurns });
+		monitor(ctx);
 	};
 
 	const enableNarrow = async (ctx: ExtensionContext): Promise<string> => {
 		const current = ctx.model && ctx.model.api !== VIRTUAL_API ? ctx.model : undefined;
 		const target = current ?? resolveTarget(ctx);
 		if (!target) return "Select a physical model first, then /window on.";
-		update({ enabled: true, lastTarget: { provider: target.provider, id: target.id } });
+		update(ctx, { enabled: true, lastTarget: { provider: target.provider, id: target.id } });
 		registeredFingerprint = undefined;
 		register(target as Model<Api>);
 		const vm = ctx.modelRegistry.find(VIRTUAL_PROVIDER, VIRTUAL_ID);
 		if (!vm || !(await pi.setModel(vm))) throw new Error("Could not select narrow/active.");
+		monitor(ctx);
 		return `sliding window on → ${target.provider}/${target.id}`;
 	};
 
 	const disableNarrow = async (ctx: ExtensionContext): Promise<string> => {
 		persistLedger();
-		update({ enabled: false });
+		update(ctx, { enabled: false });
 		stage.clear();
 		const target = resolveTarget(ctx);
 		if (target && isNarrowSelected(ctx)) await pi.setModel(target);
@@ -382,6 +440,7 @@ export default function piNarrow(pi: ExtensionAPI) {
 			epoch: ledger.epoch,
 			synthesisMaxTokens: config.synthesisMaxTokens,
 			synthesisNote: synthesis.note,
+			...readActivity(ctx.sessionManager.getBranch()),
 			spillEnabled: config.spillEnabled,
 			spillThresholdBytes: config.spillThresholdBytes,
 			readSpillThresholdBytes: config.readSpillThresholdBytes,
@@ -399,9 +458,9 @@ export default function piNarrow(pi: ExtensionAPI) {
 	const bool = (v: string | undefined) => v === "on" || v === "true" || v === "1";
 
 	const windowCommand = {
-		description: "Sliding window: [inspect|refs|on|off|status|soft 136k|hard 180k|tail 128k|output 8192|spill on|off|stage on|off|swap]",
+		description: "Sliding window: [inspect|refs|activity|synthesis|on|off|status|soft 136k|hard 180k|tail 128k|output 8192|spill on|off|stage on|off|swap]",
 		getArgumentCompletions: (prefix: string) =>
-			["inspect", "refs", "on", "off", "status", "soft ", "hard ", "tail ", "output ", "spill ", "stage ", "swap"]
+			["inspect", "refs", "activity", "synthesis", "on", "off", "status", "soft ", "hard ", "tail ", "output ", "spill ", "stage ", "swap"]
 				.filter((v) => v.startsWith(prefix.trim()))
 				.map((v) => ({ value: v, label: v })),
 		handler: async (args: string, ctx: ExtensionContext) => {
@@ -411,11 +470,16 @@ export default function piNarrow(pi: ExtensionAPI) {
 			const arg = rest.join(" ");
 			const say = (m: string, level: "info" | "warning" | "error" = "info") => ctx.ui.notify(m, level);
 
-			if (verb === "" || verb === "inspect" || verb === "refs") {
+			if (verb === "" || verb === "inspect" || verb === "refs" || verb === "activity" || verb === "synthesis") {
 				if (!ctx.hasUI || typeof ctx.ui.custom !== "function") {
+					if (verb === "activity" || verb === "synthesis") {
+						const history = readActivity(ctx.sessionManager.getBranch());
+						if (verb === "synthesis") return say(history.document ?? "No completed synthesis on this branch.");
+						return say([history.costs, ...history.activity].join("\n"));
+					}
 					return say(statusText(ctx));
 				}
-				const initialTab: WindowTab = verb === "refs" ? "refs" : "window";
+				const initialTab: WindowTab = verb === "" || verb === "inspect" ? "window" : verb;
 				await openWindowInspector(ctx, {
 					data: inspectorData(ctx),
 					initialTab,
@@ -425,7 +489,7 @@ export default function piNarrow(pi: ExtensionAPI) {
 					},
 					onConfigure: async (patch: WindowConfigPatch) => {
 						const { enabled, ...restPatch } = patch;
-						if (Object.keys(restPatch).length > 0) update(restPatch);
+						if (Object.keys(restPatch).length > 0) update(ctx, restPatch);
 						if (enabled === true && !(isNarrowSelected(ctx) && config.enabled)) {
 							const msg = await enableNarrow(ctx);
 							if (msg.startsWith("Select a physical model")) throw new Error(msg);
@@ -438,7 +502,7 @@ export default function piNarrow(pi: ExtensionAPI) {
 						forceSwapNow(ctx);
 						return inspectorData(ctx);
 					},
-				});
+				}, refresh => { refreshInspector = refresh; }).finally(() => { refreshInspector = undefined; });
 				return;
 			}
 
@@ -456,7 +520,7 @@ export default function piNarrow(pi: ExtensionAPI) {
 				case "tail": {
 					const bytes = parseByteInput(arg, true);
 					if (bytes === undefined) return say("Usage: /window tail 128k | off (UTF-8 bytes)", "warning");
-					update(bytes ? { keepRecentBytes: bytes, keepTail: true } : { keepTail: false });
+					update(ctx, bytes ? { keepRecentBytes: bytes, keepTail: true } : { keepTail: false });
 					return say(statusText(ctx));
 				}
 				case "soft":
@@ -464,17 +528,17 @@ export default function piNarrow(pi: ExtensionAPI) {
 				case "output": {
 					const n = parseTokenCount(arg);
 					if (!n) return say(`Usage: /window ${verb} ${verb === "output" ? "8192" : "136k"}`, "warning");
-					update(verb === "soft" ? { softCeilingTokens: n } : verb === "hard" ? { hardCeilingTokens: n } : { synthesisMaxTokens: n });
+					update(ctx, verb === "soft" ? { softCeilingTokens: n } : verb === "hard" ? { hardCeilingTokens: n } : { synthesisMaxTokens: n });
 					return say(statusText(ctx));
 				}
 				case "baton":
 				case "baton-thinking":
 					return say("Synthesis uses the active model and thinking level. /window output sets the token budget.");
 				case "spill":
-					update({ spillEnabled: bool(arg) });
+					update(ctx, { spillEnabled: bool(arg) });
 					return say(`spill ${config.spillEnabled ? "on" : "off"}`);
 				case "stage":
-					update({ stageReadSlices: bool(arg) });
+					update(ctx, { stageReadSlices: bool(arg) });
 					return say(`stage ${config.stageReadSlices ? "on" : "off"}`);
 				case "swap": {
 					forceSwapNow(ctx);
@@ -489,7 +553,7 @@ export default function piNarrow(pi: ExtensionAPI) {
 				case "status":
 					return say(statusText(ctx));
 				default:
-					return say(`Unknown /window argument "${trimmed}" (expected inspect | refs | on | off | status | soft | hard | tail | output | spill | stage | swap)`, "warning");
+					return say(`Unknown /window argument "${trimmed}" (expected inspect | refs | activity | synthesis | on | off | status | soft | hard | tail | output | spill | stage | swap)`, "warning");
 			}
 		},
 	};

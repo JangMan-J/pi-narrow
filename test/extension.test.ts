@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { convertToLlm, type ExtensionAPI, SessionManager } from "@earendil-works/pi-coding-agent";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { fauxAssistantMessage, fauxToolCall, type Message, type SimpleStreamOptions } from "@earendil-works/pi-ai";
 import piNarrow from "../index.ts";
 import {
@@ -13,6 +13,7 @@ import {
 
 const dirs: string[] = [];
 afterEach(() => {
+	vi.useRealTimers();
 	for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 	delete process.env.PI_CODING_AGENT_DIR;
 });
@@ -80,6 +81,9 @@ function setup(config: Record<string, unknown>) {
 	const commands = new Map<string, (args: string, c: any) => Promise<void>>();
 	let command: ((args: string, c: any) => Promise<void>) | undefined;
 	const usage: Parameters<ExtensionAPI["appendUsage"]>[0][] = [];
+	const events: { type: string; customType: string; data: unknown; timestamp: string }[] = [];
+	const statuses: (string | undefined)[] = [];
+	const renderers = new Map<string, (entry: unknown, opts: unknown, theme: unknown) => any>();
 	const savedLedgers: { turnCount: number }[] = [];
 	let route: ((req: { purpose: string }, context: unknown) => { ephemeralTail?: string }) | undefined;
 	const calls: string[] = [];
@@ -98,8 +102,10 @@ function setup(config: Record<string, unknown>) {
 			route = undefined;
 			calls.push("unregister");
 		},
-		appendEntry: (_type: string, ledger: { turnCount: number }) => {
-			savedLedgers.push(ledger);
+		registerEntryRenderer: (name: string, renderer: any) => renderers.set(name, renderer),
+		appendEntry: (customType: string, ledger: { turnCount: number }) => {
+			if (customType === "pi-narrow.ledger") savedLedgers.push(ledger);
+			else events.push({ type: "custom", customType, data: ledger, timestamp: new Date().toISOString() });
 			calls.push("appendEntry");
 		},
 		appendUsage: (record: Parameters<ExtensionAPI["appendUsage"]>[0]) => usage.push(record),
@@ -134,7 +140,14 @@ function setup(config: Record<string, unknown>) {
 		},
 		sessionManager: { getBranch: () => [], getSessionId: () => "test-session" },
 		getContextUsage: () => ({ tokens: usageTokens, contextWindow: 1_000_000, percent: null }),
-		ui: { notify: (m: string) => notes.push(m) },
+		ui: {
+			notify: (m: string) => notes.push(m),
+			setStatus: (key: string, value: string | undefined) => {
+				expect(key).toBe("pi-narrow");
+				statuses.push(value);
+			},
+			theme: { fg: (_color: string, s: string) => s },
+		},
 	};
 
 	const user = (id: string, text = WORDS) => ({
@@ -186,12 +199,189 @@ function setup(config: Record<string, unknown>) {
 		fire: (name: string, event: Record<string, unknown> = {}) => handlers.get(name)?.(event, ctx),
 		route: (purpose = "continuation") => route!({ purpose }, ctx),
 		usage,
-		savedLedgers,
+		savedLedgers, events, statuses, notes,
+		notices: () => events.map(e => renderers.get(e.customType)?.(e, {}, ctx.ui.theme)?.render(160).join("\n")).join("\n"),
 		setUsage: (n: number | null) => (usageTokens = n),
 	};
 }
 
 const settle = () => new Promise<void>(resolve => setImmediate(resolve));
+
+describe("Narrow activity", () => {
+	function watching() {
+		const h = setup({ keepTail: false });
+		h.ctx.hasUI = true;
+		h.setUsage(15_000);
+		h.fire("session_start");
+		const entries = [h.user("u"), h.assistant("a", 17_000)];
+		return { ...h, entries };
+	}
+
+	it("animates only in flight, distinguishes ready from adopted, then reports measured savings", async () => {
+		vi.useFakeTimers();
+		const h = watching();
+		expect(h.statuses.at(-1)).toContain("15k/16k/40k");
+		const response = Promise.withResolvers<unknown>();
+		h.ctx.modelRegistry.completeSimple = () => response.promise;
+		h.turnEnd(h.entries, 17_000);
+		expect(h.notices()).toMatch(/synthesis started/i);
+		const initial = h.statuses.at(-1);
+		vi.advanceTimersByTime(120);
+		expect(initial).toContain("⠋");
+		expect(h.statuses.at(-1)).toContain("⠙");
+		vi.advanceTimersByTime(960);
+		expect(h.statuses.at(-1)).not.toEqual(initial);
+		expect(h.statuses.at(-1)).toMatch(/Narrow.*1s/);
+		expect(h.events).toHaveLength(1);
+		response.resolve({ stopReason: "stop", content: [{ type: "text", text: "Saved state" }],
+			usage: { input: 100, cacheRead: 900, cacheWrite: 0, output: 42, cost: { total: 0.03 } } });
+		await vi.advanceTimersByTimeAsync(0);
+		expect(h.statuses.at(-1)).toMatch(/ready/i);
+		expect(vi.getTimerCount()).toBe(0);
+		expect(h.notices()).toMatch(/ready.*1\.1s.*42.*90%/is);
+		expect(h.notices()).not.toMatch(/replaced/i);
+		const swap = h.turnEnd([...h.entries, h.user("late"), h.assistant("later", 18_000)], 18_000);
+		expect(swap.entries[1]).toMatchObject({ type: "custom", customType: "pi-narrow.activity" });
+		h.events.push({ ...swap.entries[1], timestamp: new Date().toISOString() });
+		expect(h.notices()).toMatch(/window replaced.*18k.*~.*1 exchange/is);
+		h.turnEnd([h.user("u2"), h.assistant("a2", 9_000)], 9_000);
+		expect(h.notices()).toMatch(/measured.*9k.*50%/is);
+		expect(h.statuses.at(-1)).toContain("9k/16k/40k");
+		h.ctx.sessionManager.getBranch = () => [...h.events, ...h.usage.map(r => ({...r, type: "usage"}))];
+		const reloaded = setup({});
+		reloaded.ctx.sessionManager = h.ctx.sessionManager;
+		await reloaded.fire("session_start");
+		expect(await reloaded.runWindow("activity")).toMatch(/\$0\.03.*measured/is);
+		expect(await reloaded.runWindow("synthesis")).toContain("Saved state");
+		expect(await reloaded.status()).toMatch(/predicted .* reclaimed.*actual 50% reclaimed/);
+	});
+
+	it("refreshes an open inspector when background synthesis finishes", async () => {
+		const h = watching();
+		const response = Promise.withResolvers<unknown>();
+		h.ctx.modelRegistry.completeSimple = () => response.promise;
+		h.ctx.sessionManager.getBranch = () => h.events;
+		h.turnEnd(h.entries, 17_000);
+		const done = Promise.withResolvers<void>();
+		let panel: any;
+		h.ctx.ui.custom = (factory: any) => {
+			panel = factory({ requestRender: () => {} }, { ...h.ctx.ui.theme, bold: (s: string) => s }, {}, done.resolve);
+			return done.promise;
+		};
+		const command = h.runWindow("synthesis");
+		expect(panel.render(80).join("\n")).toContain("No completed synthesis");
+		response.resolve(fauxAssistantMessage("The last document."));
+		await settle();
+		expect(panel.render(80).join("\n")).toContain("The last document.");
+		panel.handleInput("\x1b");
+		await command;
+	});
+
+	it("warns on hard fallback and ignores the aborted fork's late result", async () => {
+		const h = watching();
+		const response = Promise.withResolvers<unknown>();
+		h.ctx.modelRegistry.completeSimple = () => response.promise;
+		h.turnEnd(h.entries, 17_000);
+		const swap = h.turnEnd([...h.entries, h.user("late"), h.assistant("later", 41_000)], 41_000);
+		h.events.push(swap.entries[1]);
+		expect(h.notices()).toMatch(/fallback.*hard/i);
+		expect(h.statuses.at(-1)).toMatch(/fallback/i);
+		response.resolve({ stopReason: "stop", content: [{ type: "text", text: "stale" }] });
+		await settle();
+		expect(h.notices()).not.toMatch(/ready|stale/);
+	});
+
+	it("shows failures, discards and model changes; stops repainting on shutdown", async () => {
+		vi.useFakeTimers();
+		const h = watching();
+		h.ctx.modelRegistry.completeSimple = async () => { throw new Error("offline"); };
+		h.turnEnd(h.entries, 17_000);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(h.notices()).toMatch(/failed.*offline/i);
+		expect(vi.getTimerCount()).toBe(0);
+		h.ctx.modelRegistry.completeSimple = () => new Promise(() => {});
+		h.turnEnd(h.entries, 17_000);
+		await h.fire("model_select", { previousModel: h.ctx.model, model: { provider: "p", id: "m" } });
+		expect(h.notices()).toMatch(/discarded.*model/i);
+		expect(h.notices()).toMatch(/inactive.*p\/m/i);
+		expect(h.statuses.at(-1)).toMatch(/paused/i);
+		expect(vi.getTimerCount()).toBe(0);
+		await h.fire("model_select", { model: h.ctx.model });
+		h.turnEnd(h.entries, 17_000);
+		expect(vi.getTimerCount()).toBe(1);
+		await h.fire("session_shutdown", { reason: "reload" });
+		expect(h.statuses.at(-1)).toBeUndefined();
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("records a rejected completed document before a hard fallback and keeps it inspectable", async () => {
+		const h = watching();
+		h.ctx.modelRegistry.completeSimple = async () => fauxAssistantMessage("Too long\n" + WORDS.repeat(8));
+		h.turnEnd(h.entries, 17_000);
+		await settle();
+		const swap = h.turnEnd([...h.entries, h.user("late"), h.assistant("later", 41_000)], 41_000);
+		h.events.push({ ...swap.entries[1], timestamp: new Date().toISOString() });
+		h.ctx.sessionManager.getBranch = () => h.events;
+		expect(h.notices()).toMatch(/ready.*discarded.*not save space.*fallback/is);
+		expect(h.notices()).not.toContain("Too long");
+		expect(await h.runWindow("synthesis")).toContain("Too long\n");
+		expect(await h.runWindow("activity")).toMatch(/fallback.*discarded.*ready/is);
+	});
+
+	it("keeps running when a footer or activity write fails", async () => {
+		vi.useFakeTimers();
+		const h = watching();
+		h.ctx.ui.setStatus = () => { throw new Error("UI closed"); };
+		h.events.push = () => { throw new Error("activity unavailable"); };
+		h.turnEnd(h.entries, 17_000);
+		await vi.advanceTimersByTimeAsync(300);
+		expect(h.usage).toHaveLength(1);
+		expect(vi.getTimerCount()).toBe(0);
+		const swap = h.turnEnd([...h.entries, h.user("u"), h.assistant("a", 19_000)], 19_000);
+		expect(swap.entries[0].summary).toContain("swaps the same model");
+	});
+
+	it("reports a hold once and clears an active ticker when switched off", async () => {
+		vi.useFakeTimers();
+		const h = watching();
+		h.turnEnd(h.entries, 17_000, "toolUse");
+		h.turnEnd(h.entries, 17_000, "toolUse");
+		expect(h.notices()).toMatch(/unchanged.*no replaceable history/i);
+		expect(h.events).toHaveLength(1);
+		expect(h.statuses.at(-1)).toContain("held");
+		h.ctx.modelRegistry.completeSimple = () => new Promise(() => {});
+		h.turnEnd(h.entries, 17_000);
+		expect(vi.getTimerCount()).toBe(1);
+		await h.run("off");
+		expect(h.statuses.at(-1)).toBeUndefined();
+		expect(vi.getTimerCount()).toBe(0);
+		expect(h.notices()).toMatch(/discarded.*off/i);
+	});
+
+	it("restores an earlier Narrow handoff, not a fallback or unrelated compaction", async () => {
+		const h = setup({});
+		h.ctx.sessionManager.getBranch = () => [
+			{ type: "message", message: { role: "user", content: "Session start" } },
+			{ type: "compaction", details: { narrow: true }, summary: "Last adopted handoff" },
+			{ type: "compaction", details: { narrow: true }, summary: "Last adopted handoff\n<!-- pi-narrow burst-fallback -->\nOther" },
+			{ type: "compaction", summary: "Manual summary" },
+		];
+		h.ctx.hasUI = true;
+		h.ctx.model = { provider: "p", id: "m" };
+		await h.fire("session_start");
+		expect(h.statuses.at(-1)).toContain("paused");
+		expect(h.notes.join("\n")).toMatch(/Narrow inactive.*window on/i);
+		expect(await h.runWindow("synthesis")).toBe("Last adopted handoff");
+	});
+
+	it("keeps headless sessions free of tickers", async () => {
+		const h = setup({});
+		h.fire("session_start");
+		h.turnEnd([h.user("u"), h.assistant("a", 17_000)], 17_000);
+		await settle();
+		expect(h.statuses).toEqual([]);
+	});
+});
 
 describe("/window command", () => {
 	it("registers /window alongside /narrow and opens the inspector when UI is available", async () => {
@@ -409,6 +599,7 @@ describe("extension turn_end swap", () => {
 		session.appendMessage({ role: "user", content: "new", timestamp: 3 });
 		session.appendMessage(fauxAssistantMessage("new reply"));
 		expect(await h.turnEnd(session.buildSessionProjection().entries, 19_000)).toBeUndefined();
+		expect(h.notices()).toMatch(change === "branch" ? /discarded.*branch changed/i : /discarded.*snapshot changed/i);
 		expect(h.savedLedgers).toHaveLength(0);
 	});
 

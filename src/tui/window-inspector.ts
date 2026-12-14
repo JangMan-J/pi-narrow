@@ -10,6 +10,7 @@ import {
   matchesKey,
   truncateToWidth,
   visibleWidth,
+  wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import {
   SYNTHESIS_STEPS,
@@ -36,7 +37,7 @@ import {
   windowStart,
 } from "./frame.ts";
 
-export type WindowTab = "window" | "refs";
+export type WindowTab = "window" | "refs" | "activity" | "synthesis";
 export type WindowControlId =
   | "enabled"
   | "softCeilingTokens"
@@ -53,6 +54,8 @@ export type WindowControlId =
 export const WINDOW_TABS: readonly { id: WindowTab; label: string }[] = [
   { id: "window", label: "Window" },
   { id: "refs", label: "Spilled Refs" },
+  { id: "activity", label: "Activity" },
+  { id: "synthesis", label: "Synthesis" },
 ];
 
 export interface WindowTheme {
@@ -79,6 +82,9 @@ export interface WindowInspectorData {
   readonly epoch: number;
   readonly synthesisMaxTokens: number;
   readonly synthesisNote: string;
+  readonly activity?: readonly string[];
+  readonly costs?: string;
+  readonly document?: string;
   readonly spillEnabled: boolean;
   readonly spillThresholdBytes?: number;
   readonly readSpillThresholdBytes?: number;
@@ -276,6 +282,10 @@ function tabHeader(tab: WindowTab): { header: string; emptyMessage: string } {
       return { header: "  Setting             Value", emptyMessage: "No window settings." };
     case "refs":
       return { header: "  Ref · Tool · Path · Lines · Bytes", emptyMessage: "No spilled refs." };
+    case "activity":
+      return { header: "  UTC       Activity · newest first", emptyMessage: "No activity on this branch." };
+    case "synthesis":
+      return { header: "  Last completed synthesis · see Activity for adoption", emptyMessage: "No completed synthesis on this branch." };
   }
 }
 
@@ -285,6 +295,7 @@ export class WindowInspectorOverlay implements Component, Focusable {
   private data: WindowInspectorData;
   private activeTab: WindowTab;
   private selected = 0;
+  private textWidth = 74;
   private isFocused = false;
   private refreshing = false;
   private refreshSeq = 0;
@@ -611,11 +622,12 @@ export class WindowInspectorOverlay implements Component, Focusable {
       return;
     }
 
-    if (this.input.getValue() === "" && matchesKey(data, Key.left)) {
+    const filtering = this.activeTab === "refs" && this.input.getValue() !== "";
+    if (!filtering && matchesKey(data, Key.left)) {
       this.stepTab(-1);
       return;
     }
-    if (this.input.getValue() === "" && matchesKey(data, Key.right)) {
+    if (!filtering && matchesKey(data, Key.right)) {
       this.stepTab(1);
       return;
     }
@@ -635,6 +647,7 @@ export class WindowInspectorOverlay implements Component, Focusable {
       this.moveSelection(1, true);
       return;
     }
+    if (this.activeTab !== "refs") return;
     const before = this.input.getValue();
     this.input.handleInput(data);
     if (this.input.getValue() !== before) this.selected = 0;
@@ -679,6 +692,7 @@ export class WindowInspectorOverlay implements Component, Focusable {
         ? `  ${this.input.render(inputWidth - 2)[0] ?? ""}`
         : undefined;
 
+    this.textWidth = Math.max(1, width - 2);
     const { header, emptyMessage } = tabHeader(this.activeTab);
     const filtered = this.filteredRows();
     const total = filtered.length;
@@ -691,7 +705,7 @@ export class WindowInspectorOverlay implements Component, Focusable {
     let status: string;
     if (total === 0) {
       const tabLabel = WINDOW_TABS.find((t) => t.id === this.activeTab)?.label.toLowerCase() ?? "items";
-      const empty = this.input.getValue().trim() ? `No matching ${tabLabel}.` : emptyMessage;
+      const empty = this.activeTab === "refs" && this.input.getValue().trim() ? `No matching ${tabLabel}.` : emptyMessage;
       rows = [`  ${this.theme.fg("dim", empty)}`];
       status = this.refreshError
         ? this.theme.fg("error", `(0/0) Refresh failed: ${this.refreshError}`)
@@ -728,11 +742,15 @@ export class WindowInspectorOverlay implements Component, Focusable {
         return `  ${row.text}`;
       });
       const current = filtered[selected]!;
-      const savedNote = totalRefs > this.data.refs.length ? ` of ${totalRefs} saved` : "";
+      const savedNote = this.activeTab === "refs" && totalRefs > this.data.refs.length ? ` of ${totalRefs} saved` : "";
       const pos = `(${selected + 1}/${total}${savedNote})`;
       status = this.refreshError
         ? this.theme.fg("error", `${pos} Refresh failed: ${this.refreshError}`)
         : `${this.theme.fg("accent", pos)} ${this.theme.fg("muted", current.detail)}`;
+    }
+
+    if (this.activeTab === "activity" && this.data.costs && !this.refreshError) {
+      status = this.theme.fg("muted", `${total ? `(${selected + 1}/${total}) ` : "  "}${this.data.costs}`);
     }
 
     const swBadge = this.data.enabled ? "on" : "off";
@@ -741,8 +759,8 @@ export class WindowInspectorOverlay implements Component, Focusable {
     const leftKeys = this.editing
       ? "Enter save · Esc cancel"
       : this.activeTab === "window"
-        ? "↑↓ select · ←→ step · Space/Enter toggle or edit · Tab tab · Ctrl+T on/off · Ctrl+R refresh · Esc close"
-        : "Tab/←→ tab · ↑↓ row · PgUp/Dn page · Ctrl+R refresh · Esc close";
+        ? "↑↓ select · ←→ step · Enter edit · Tab views · Ctrl+T on/off · Esc close"
+        : "Tab/←→ views · ↑↓ row · PgUp/Dn page · Ctrl+R refresh · Esc close";
     const rightKeys = this.refreshing ? "refreshing…" : "";
     const keys = rightKeys ? (spread(leftKeys, rightKeys, width, measure) ?? leftKeys) : leftKeys;
 
@@ -779,11 +797,25 @@ export class WindowInspectorOverlay implements Component, Focusable {
         return formatWindowRows(this.data);
       case "refs":
         return formatRefRows(this.data.refs);
+      case "activity":
+        return (this.data.activity ?? []).flatMap(event => {
+          const stamp = event.slice(0, 10);
+          const body = wrapTextWithAnsi(event.slice(10), Math.max(1, this.textWidth - 10));
+          return body.map((line, index) => ({
+            text: (index === 0 ? stamp : " ".repeat(10)) + line,
+            detail: "", search: "",
+          }));
+        });
+      case "synthesis":
+        return this.data.document
+          ? wrapTextWithAnsi(this.data.document, this.textWidth)
+              .map(text => ({ text, detail: this.data.synthesisNote, search: "" }))
+          : [];
     }
   }
 
   private filteredRows(): InspectorRow[] {
-    if (this.activeTab === "window") return this.rawRows();
+    if (this.activeTab !== "refs") return this.rawRows();
     return fuzzyFilter(this.rawRows(), this.input.getValue(), (row) => row.search);
   }
 
@@ -808,6 +840,7 @@ export class WindowInspectorOverlay implements Component, Focusable {
 export async function openWindowInspector(
   ctx: ExtensionContext,
   options: Omit<WindowInspectorOverlayOptions, "theme" | "onClose" | "onRender">,
+  onOpen?: (refresh: () => void) => void,
 ): Promise<void> {
   if (!ctx.hasUI || typeof ctx.ui.custom !== "function") return;
   await ctx.ui.custom<void>((tui, theme, _kb, done) => {
@@ -821,6 +854,7 @@ export async function openWindowInspector(
       onRender: () => tui.requestRender(),
     });
     overlay.focused = true;
+    onOpen?.(() => void overlay.refresh());
     return overlay;
   });
 }

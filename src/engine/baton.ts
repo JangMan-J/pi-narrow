@@ -50,6 +50,11 @@ interface Boundary {
 	recordUsage: (usage: Usage, durationMs: number) => void;
 }
 
+export type SynthesisEvent =
+	| { kind: "started"; target: string; tokens: number; budget: number }
+	| { kind: "ready"; duration: number; input: number; cached: number; output: number; document: string }
+	| { kind: "failed" | "discarded" | "held"; reason: string };
+
 interface Job {
 	abort: AbortController;
 	count: number;
@@ -63,6 +68,8 @@ export interface Swap {
 	firstKeptId: string | null;
 	summary: string;
 	estimated: number;
+	cut: number;
+	fallback: boolean;
 }
 
 /** One in-flight or ready document per conversation. Only a host boundary can adopt it. */
@@ -70,12 +77,27 @@ export class SynthesisWindow {
 	private job?: Job;
 	note = "idle";
 
+	constructor(private readonly report?: (event: SynthesisEvent) => void) {}
+
 	get busy() { return this.job !== undefined; }
 
-	cancel(note = "idle") {
+	private clear(note: string) {
 		this.job?.abort.abort();
 		this.job = undefined;
 		this.note = note;
+	}
+
+	cancel(reason = "idle") {
+		const job = this.job;
+		this.clear(reason);
+		if (job) this.report?.({ kind: "discarded", reason });
+	}
+
+	private hold(reason: string): undefined {
+		const note = `holding window (${reason})`;
+		if (this.note === note) return;
+		this.note = note;
+		this.report?.({ kind: "held", reason });
 	}
 
 	boundary(b: Boundary, prepareOnly = false): Swap | undefined {
@@ -86,8 +108,10 @@ export class SynthesisWindow {
 			this.cancel("select a physical model");
 			return;
 		}
-		if (this.job && (target !== this.job.target || entries.length < this.job.count ||
-			prefixHash(entries, this.job.count) !== this.job.hash)) this.cancel("snapshot changed");
+		if (this.job && target !== this.job.target) this.cancel("target model changed");
+		if (this.job && (entries.length < this.job.count || prefixHash(entries, this.job.count) !== this.job.hash)) {
+			this.cancel("snapshot changed");
+		}
 
 		const hard = tokens >= hardCeilingTokens;
 		if (this.job && !this.job.document && !hard) return;
@@ -96,20 +120,28 @@ export class SynthesisWindow {
 		const size = measureWindow(entries, tokens, b.estimate);
 		const limit = model.contextWindow || Infinity;
 		const extra = estimateTextTokens(b.ephemeral ?? "");
-		const useful = (cut: number, added: number) => {
+		const fit = (cut: number, added: number): number | string => {
 			const projected = size.project(cut, added);
-			if (cut <= size.firstConversation || projected >= size.unmodified || projected + extra >= limit) return;
+			if (cut <= size.firstConversation) return "no replaceable history";
+			if (projected >= size.unmodified) return "replacement would not save space";
+			if (projected + extra >= limit) return "replacement would exceed context";
 			// A large durable anchor can keep the prompt above soft after a reset.
 			// Batch small gains there rather than invalidating the cache on each reply.
 			const margin = Math.min(hardCeilingTokens - softCeilingTokens, softCeilingTokens * 0.05);
-			if (projected >= softCeilingTokens && size.unmodified - projected < margin && size.unmodified + extra < limit) return;
+			if (projected >= softCeilingTokens && size.unmodified - projected < margin && size.unmodified + extra < limit) {
+				return "savings too small above soft ceiling";
+			}
 			return projected + extra;
 		};
 		const adopt = (cut: number, summary: string, fallback: boolean): Swap | undefined => {
-			const estimated = useful(cut, b.replacementTokens(summary));
-			if (estimated === undefined) return;
-			this.cancel(`${fallback ? "burst fallback" : "swapped"} epoch ${b.ledger.epoch + 1}`);
-			return { firstKeptId: entries[cut]?.id ?? null, summary, estimated };
+			const estimated = fit(cut, b.replacementTokens(summary));
+			if (typeof estimated === "string") {
+				if (fallback) this.hold(`hard ceiling, fallback skipped: ${estimated}`);
+				else this.cancel(estimated);
+				return;
+			}
+			this.clear(`${fallback ? "burst fallback" : "swapped"} epoch ${b.ledger.epoch + 1}`);
+			return { firstKeptId: entries[cut]?.id ?? null, summary, estimated, cut, fallback };
 		};
 
 		// An emergency can replace the document, not move its cut past a
@@ -118,34 +150,34 @@ export class SynthesisWindow {
 		if (this.job?.document && !prepareOnly) {
 			const swap = adopt(this.job.cut, withReferences(this.job.document, b.ledger), false);
 			if (swap) return swap;
-			this.cancel("holding window (no useful cut)");
 		}
 		if (this.job && prepareOnly) return;
 
 		const cut = emergencyCut ?? selectCut(entries, config.keepTail ? config.keepRecentBytes : 0, b.active);
 		if (hard) {
-			this.cancel("holding window (hard limit)");
-			if (prepareOnly) return;
+			if (this.job) this.cancel("hard ceiling reached before synthesis finished");
+			if (prepareOnly) return this.hold("hard ceiling reached");
 			const users = entries.slice(0, cut).filter(isExchangeStart)
 				.map(e => blockText(e.messages.find(m => m.role === "user")?.content));
 			return adopt(cut, emergencySummary(b.ledger, b.previous, users), true);
 		}
-		if (useful(cut, b.replacementTokens("") + 256) === undefined) {
-			this.note = "holding window (too little history to replace)";
-			return;
-		}
+		const projected = fit(cut, b.replacementTokens("") + 256);
+		if (typeof projected === "string") return this.hold(projected);
 		const prompt = synthesisPrompt();
 		const maxTokens = Math.min(config.synthesisMaxTokens, model.maxTokens || Infinity);
 		if (size.unmodified + estimateTextTokens(prompt) + maxTokens > limit) {
-			this.note = "holding window (fork would exceed context)";
-			return;
+			return this.hold("fork would exceed context");
 		}
 
 		const job: Job = { abort: new AbortController(), count: entries.length, hash: prefixHash(entries), target, cut };
 		this.job = job;
 		this.note = `preparing via ${model.id}`;
+		this.report?.({ kind: "started", target, tokens, budget: maxTokens });
 		void this.run(job, b, prompt, maxTokens).catch(error => {
-			if (this.job === job) this.cancel(`synthesis failed: ${error instanceof Error ? error.message : String(error)}`);
+			if (this.job !== job) return;
+			const reason = (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 300);
+			this.clear(`synthesis failed: ${reason}`);
+			this.report?.({ kind: "failed", reason });
 		});
 	}
 
@@ -169,12 +201,15 @@ export class SynthesisWindow {
 		if (this.job !== job) return;
 		const duration = Date.now() - started;
 		b.recordUsage(response.usage, duration);
-		if (response.stopReason !== "stop" || response.content.some(block => block.type === "toolCall")) {
+		if (response.stopReason !== "stop") {
 			throw new Error(response.errorMessage || `incomplete document (${response.stopReason})`);
 		}
+		if (response.content.some(block => block.type === "toolCall")) throw new Error("document contains a tool call");
 		const document = blockText(response.content).trim();
 		if (!document) throw new Error("empty document");
 		job.document = document;
 		this.note = `ready (${duration}ms, ${b.model.id})`;
+		const { input, cacheRead, cacheWrite, output } = response.usage;
+		this.report?.({ kind: "ready", duration, document, input: input + cacheRead + cacheWrite, cached: cacheRead, output });
 	}
 }

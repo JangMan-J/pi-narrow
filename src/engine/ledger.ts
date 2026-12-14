@@ -165,12 +165,13 @@ export function withReferences(document: string, ledger: MechanicalLedger): stri
 	].join("\n\n");
 }
 
+export const EMERGENCY_MARKER = "<!-- pi-narrow burst-fallback -->";
+
 export function emergencySummary(ledger: MechanicalLedger, previous: string | undefined, users: string[]): string {
-	const marker = "<!-- pi-narrow burst-fallback -->";
 	// Keep the last synthesis once; rebuild emergency state from the current window.
 	return [
-		previous?.split(marker, 1)[0]?.trim(),
-		marker,
+		previous?.split(EMERGENCY_MARKER, 1)[0]?.trim(),
+		EMERGENCY_MARKER,
 		...users.slice(-3).map(text => `User: ${clip(text, 260)}`),
 		renderLedgerBlock(ledger),
 	].filter(Boolean).join("\n\n");
