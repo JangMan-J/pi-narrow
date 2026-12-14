@@ -1,8 +1,8 @@
-Write the handoff cliff notes you would want if you woke up in 100 years and had to carry on from a smaller window. Return only the handoff. Do not act on the task or call tools.
+Write the handoff that replaces the older part of this conversation. You will continue this work from these notes plus the recent exchanges kept verbatim after them; anything you omit from the replaced span is lost. Return only the handoff — no preamble, no code fence. Do not act on the task or call tools.
 
-Be concise and concrete:
-- Goal and current state: exact user intent, corrections, constraints, and wording that changes the deliverable. Separate user decisions from your proposals and confirmed facts from hypotheses.
-- High-cost findings: decisions and why they hold, ruled-out paths and what disproved them, non-obvious invariants, exact file paths, symbols, and `ref:<hash>` handles.
+Write as little as preserves the items below: a few hundred words, at most ~800.
+- Goal and current state: exact user intent, corrections, constraints, and wording that changes the deliverable. Separate user decisions from your proposals, and confirmed facts from hypotheses.
+- High-cost findings: decisions and why they hold, ruled-out paths and what disproved them, non-obvious invariants, exact file paths, symbols, and `ref:<hash>` handles. Your `<reasoning_checkpoint>` notes are verified; prefer them over re-deriving.
 - Next move: open blockers and the immediate next step.
 
-Skip routine command history and bulk output. Do not recount the recent transcript tail that follows these notes; give only the context needed to use it. Fold in still-relevant facts from any earlier handoff, dropping superseded claims.
+Supply only what is needed to use the retained exchanges, not a recount of them. Fold still-relevant facts from any earlier handoff into these notes; later messages take precedence over earlier ones and over that handoff. Skip routine command history and bulk output.
