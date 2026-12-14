@@ -308,10 +308,20 @@ export default function piNarrow(pi: ExtensionAPI) {
 		if (ok) stage.advanceTurn();
 		if (!config.checkpoints || !ok) return;
 		const extracted = extractCheckpoint(assistant);
-		if (!extracted) return;
-		pendingCheckpointSummary = extracted.summary;
-		appendSafe(CHECKPOINT_ENTRY, { epoch: ledger.epoch, summary: extracted.summary });
-		return { message: extracted.message };
+		let summary = extracted?.summary;
+		if (!summary) {
+			// Models that ignore the tag instruction still produce native reasoning; capture it so a note always lands.
+			const native = assistant.content
+				.filter(b => b.type === "thinking" && !b.redacted)
+				.map(b => b.thinking.trim())
+				.filter(Boolean)
+				.join("\n");
+			if (native) summary = native.slice(0, 600);
+		}
+		if (!summary) return;
+		pendingCheckpointSummary = summary;
+		appendSafe(CHECKPOINT_ENTRY, { epoch: ledger.epoch, summary });
+		return extracted ? { message: extracted.message } : undefined;
 	});
 
 	// ── spill + stage + ledger (tool_result runs before the result enters history) ──

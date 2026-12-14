@@ -837,6 +837,19 @@ describe("extension turn_end swap", () => {
 		expect(JSON.stringify(session.buildSessionProjection().messages)).toContain("Epoch 2 idle cliff notes");
 	});
 
+	it("falls back to native thinking when the model emits no checkpoint tag", async () => {
+		const h = setup({ checkpoints: true });
+		await h.fire("session_start");
+		const msg = fauxAssistantMessage([
+			{ type: "thinking", thinking: "**Checking tokens**\n\nRuled out cache drift; the tail expired.", thinkingSignature: '{"id":"rs_1"}' },
+			{ type: "text", text: "answer" },
+		]);
+		const end = await h.fire("message_end", { message: msg });
+		expect(end).toBeUndefined(); // native thinking left untouched
+		const note = h.events.find(e => e.customType === "pi-narrow.checkpoint");
+		expect(note?.data.summary).toContain("Ruled out cache drift");
+	});
+
 	it("delegates to normal Pi compaction at the hard cap when no usable synthesis is ready", async () => {
 		const h = setup({ keepTail: false });
 		await h.fire("session_start");
