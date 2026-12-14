@@ -277,15 +277,14 @@ describe("Narrow activity", () => {
 		await command;
 	});
 
-	it("warns on hard fallback and ignores the aborted fork's late result", async () => {
+	it("delegates to Pi compaction at the hard ceiling and ignores the aborted fork's late result", async () => {
 		const h = watching();
 		const response = Promise.withResolvers<unknown>();
 		h.ctx.modelRegistry.completeSimple = () => response.promise;
 		h.turnEnd(h.entries, 17_000);
-		const swap = h.turnEnd([...h.entries, h.user("late"), h.assistant("later", 41_000)], 41_000);
-		h.events.push(swap.entries[1]);
-		expect(h.notices()).toMatch(/fallback.*hard/i);
-		expect(h.statuses.at(-1)).toMatch(/fallback/i);
+		const decision = h.turnEnd([...h.entries, h.user("late"), h.assistant("later", 41_000)], 41_000);
+		expect(decision).toEqual({ compact: true });
+		expect(h.notices()).toMatch(/hard ceiling.*pi compaction/i);
 		response.resolve({ stopReason: "stop", content: [{ type: "text", text: "stale" }] });
 		await settle();
 		expect(h.notices()).not.toMatch(/ready|stale/);
@@ -314,18 +313,18 @@ describe("Narrow activity", () => {
 		expect(vi.getTimerCount()).toBe(0);
 	});
 
-	it("records a rejected completed document before a hard fallback and keeps it inspectable", async () => {
+	it("records a rejected completed document before delegating hard-ceiling compaction and keeps it inspectable", async () => {
 		const h = watching();
 		h.ctx.modelRegistry.completeSimple = async () => fauxAssistantMessage("Too long\n" + WORDS.repeat(8));
 		h.turnEnd(h.entries, 17_000);
 		await settle();
-		const swap = h.turnEnd([...h.entries, h.user("late"), h.assistant("later", 41_000)], 41_000);
-		h.events.push({ ...swap.entries[1], timestamp: new Date().toISOString() });
+		const decision = h.turnEnd([...h.entries, h.user("late"), h.assistant("later", 41_000)], 41_000);
+		expect(decision).toEqual({ compact: true });
 		h.ctx.sessionManager.getBranch = () => h.events;
-		expect(h.notices()).toMatch(/ready.*discarded.*not save space.*fallback/is);
+		expect(h.notices()).toMatch(/ready.*discarded.*not save space.*pi compaction/is);
 		expect(h.notices()).not.toContain("Too long");
 		expect(await h.runWindow("synthesis")).toContain("Too long\n");
-		expect(await h.runWindow("activity")).toMatch(/fallback.*discarded.*ready/is);
+		expect(await h.runWindow("activity")).toMatch(/pi compaction.*discarded.*ready/is);
 	});
 
 	it("keeps running when a footer or activity write fails", async () => {
@@ -343,14 +342,17 @@ describe("Narrow activity", () => {
 
 	it("reports a hold once and clears an active ticker when switched off", async () => {
 		vi.useFakeTimers();
-		const h = watching();
-		h.turnEnd(h.entries, 17_000, "toolUse");
-		h.turnEnd(h.entries, 17_000, "toolUse");
+		const h = setup({ keepTail: true });
+		h.ctx.hasUI = true;
+		h.fire("session_start");
+		const short = [h.user("u"), h.assistant("a", 17_000)];
+		h.turnEnd(short, 17_000, "toolUse");
+		h.turnEnd(short, 17_000, "toolUse");
 		expect(h.notices()).toMatch(/unchanged.*no replaceable history/i);
 		expect(h.events).toHaveLength(1);
 		expect(h.statuses.at(-1)).toContain("held");
 		h.ctx.modelRegistry.completeSimple = () => new Promise(() => {});
-		h.turnEnd(h.entries, 17_000);
+		h.turnEnd([...short, h.user("u2"), h.assistant("a2", 18_000)], 18_000);
 		expect(vi.getTimerCount()).toBe(1);
 		await h.run("off");
 		expect(h.statuses.at(-1)).toBeUndefined();
@@ -569,7 +571,7 @@ describe("extension turn_end swap", () => {
 		const original = readFileSync(path, "utf8");
 		expect(original).toContain("Write the handoff");
 		expect(forks[0]!.at(-1)?.content).toBe(original);
-		expect(settings[0]).toMatchObject({ reasoning: "high", maxTokens: 2048 });
+		expect(settings[0]).toMatchObject({ reasoning: "low", maxTokens: 2048 });
 		writeFileSync(path, "Keep only unresolved questions.");
 		await cycle();
 		expect(forks[1]!.at(-1)?.content).toBe("Keep only unresolved questions.");
@@ -603,7 +605,7 @@ describe("extension turn_end swap", () => {
 		expect(h.savedLedgers).toHaveLength(0);
 	});
 
-	it("aborts a slow fork at the hard limit and ignores a late completion", async () => {
+	it("aborts a slow fork at the hard limit, delegates to Pi compaction, and ignores a late completion", async () => {
 		const h = setup({ keepTail: false });
 		const pending = Promise.withResolvers<ReturnType<typeof fauxAssistantMessage>>();
 		const signals: AbortSignal[] = [];
@@ -616,14 +618,13 @@ describe("extension turn_end swap", () => {
 		const correction = [...initial, h.user("correction"), h.assistant("ack", 20_000)];
 		expect(await h.turnEnd(correction, 20_000)).toBeUndefined();
 		const grown = [...correction, h.user("now"), h.assistant("live", 41_000, "toolUse")];
-		const swap = await h.turnEnd(grown, 41_000, "toolUse");
-		expect(swap.entries[0]).toMatchObject({ firstKeptEntryId: "correction", summary: expect.stringContaining("burst-fallback") });
+		const decision = await h.turnEnd(grown, 41_000, "toolUse");
+		expect(decision).toEqual({ compact: true });
 		expect(signals).toHaveLength(1);
 		expect(signals[0]!.aborted).toBe(true);
 		pending.resolve(fauxAssistantMessage("obsolete result"));
 		await settle();
 		expect(h.usage).toHaveLength(0);
-		expect(await h.turnEnd(grown, 18_000)).toBeUndefined();
 	});
 
 	it.each(["length", "toolUse", "empty", "error", "aborted"] as const)("discards a %s response without adopting partial text", async kind => {
@@ -635,7 +636,7 @@ describe("extension turn_end swap", () => {
 		await h.turnEnd(entries, 18_000);
 		await settle();
 		const next = [...entries, h.user("now"), h.assistant("new", 41_000)];
-		expect((await h.turnEnd(next, 41_000)).entries[0].summary).toContain("burst-fallback");
+		expect(await h.turnEnd(next, 41_000)).toEqual({ compact: true });
 	});
 
 	it("prepares a synthesis at the soft ceiling, swaps at the next boundary, then measures the real result", async () => {
@@ -687,13 +688,11 @@ describe("extension turn_end swap", () => {
 		expect(swap.entries[0].firstKeptEntryId).toBe("u3");
 	});
 
-	it("a hard-limit burst keeps the in-flight exchange without a model call", async () => {
+	it("a hard-limit burst delegates to Pi compaction without launching a Narrow fork", async () => {
 		const h = setup({ keepTail: false });
 		const entries = [h.user("old"), h.assistant("old-reply", 30_000), h.user("u1"), h.assistant("a1", 41_000, "toolUse")];
-		const swap = await h.turnEnd(entries, 41_000, "toolUse");
-		expect(swap.entries[0].type).toBe("compaction");
-		expect(swap.entries[0].firstKeptEntryId).toBe("u1");
-		expect(swap.entries[0].summary).toContain("burst-fallback");
+		const decision = await h.turnEnd(entries, 41_000, "toolUse");
+		expect(decision).toEqual({ compact: true });
 		expect(h.usage).toHaveLength(0);
 	});
 
@@ -736,13 +735,16 @@ describe("extension turn_end swap", () => {
 
 	it("counts the new assistant reply when comparing a swap with the next unmodified request", async () => {
 		const h = setup({ keepTail: false });
-		const swap = await h.turnEnd([h.user("u", "hi"), h.assistant("reply", 41_000)], 41_000);
+		const entries = [h.user("u", "hi"), h.assistant("reply", 17_000)];
+		expect(await h.turnEnd(entries, 17_000)).toBeUndefined();
+		await settle();
+		const swap = await h.turnEnd(entries, 17_000);
 		expect(swap?.entries[0].type).toBe("compaction");
 		expect(swap?.entries[0].firstKeptEntryId).toBeNull();
 	});
 
-	it("declines a fork that cannot fit its output and rejects an oversized active tail", async () => {
-		const h = setup({ keepTail: false });
+	it("declines a fork that cannot fit its output, rejects an oversized retained tail, and delegates when tail is off", async () => {
+		const h = setup({ keepTail: true, keepRecentBytes: 200_000 });
 		h.ctx.modelRegistry.find("p", "m").contextWindow = 24_000;
 		const entries = [h.user("user", WORDS.repeat(5)), h.assistant("answer", 18_000)];
 		expect(await h.turnEnd(entries, 18_000)).toBeUndefined();
@@ -751,6 +753,9 @@ describe("extension turn_end swap", () => {
 		const huge = [...entries, h.user("latest"), h.assistant("active", 21_000, "toolUse", WORDS.repeat(12))];
 		expect(await h.turnEnd(huge, 21_000, "toolUse")).toBeUndefined();
 		expect(h.savedLedgers).toHaveLength(0);
+
+		await h.run("tail off");
+		expect(await h.turnEnd(huge, 21_000, "toolUse")).toEqual({ compact: true });
 	});
 
 	it("does nothing below the soft ceiling", async () => {
@@ -758,5 +763,150 @@ describe("extension turn_end swap", () => {
 		expect(await h.turnEnd([h.user("u1"), h.assistant("a1", 5_000)], 5_000)).toBeUndefined();
 		await settle();
 		expect(h.usage).toHaveLength(0);
+	});
+
+	it("swaps repeatedly across completed tool batches with a single user prompt, yields batches when ready, and adopts while idle", async () => {
+		const h = setup({ keepRecentBytes: 900 });
+		const session = SessionManager.inMemory();
+		h.ctx.sessionManager = session;
+		h.ctx.isIdle = () => false;
+		const forks: SimpleStreamOptions[] = [];
+		let pending = Promise.withResolvers<ReturnType<typeof fauxAssistantMessage>>();
+		h.ctx.modelRegistry.completeSimple = (_m: unknown, _c: unknown, opts: SimpleStreamOptions) => {
+			forks.push(opts);
+			return pending.promise;
+		};
+		h.ctx.routedModel = { thinkingLevel: "high" };
+		await h.fire("session_start");
+
+		session.appendMessage({ role: "system", content: "Instructions", timestamp: 1 });
+		session.appendMessage({ role: "user", content: "Autonomous multi-batch run " + WORDS, timestamp: 2 });
+
+		const appendBatch = (n: number, payload = "ok") => {
+			const id = `b_${n}`;
+			const call = { ...fauxToolCall("bash", { command: `echo ${n}` }), id };
+			session.appendMessage(fauxAssistantMessage([call], { stopReason: "toolUse" }));
+			session.appendMessage({ role: "toolResult", toolCallId: id, toolName: "bash",
+				content: [{ type: "text", text: payload }], isError: false, timestamp: 10 + n });
+		};
+
+		appendBatch(1, WORDS);
+		appendBatch(2, "step2-done");
+		// Crosses soft ceiling inside a single user exchange: launches low-effort synthesis at completed batch boundary!
+		expect(await h.turnEnd(session.buildSessionProjection().entries, 18_000, "toolUse")).toBeUndefined();
+		expect(forks).toHaveLength(1);
+		expect(forks[0]?.reasoning).toBe("low");
+
+		// While synthesis finishes during the next batch, completed step 1 runs, then step 2 yields cleanly!
+		await h.fire("turn_start", { turnIndex: 3, timestamp: 30 });
+		expect(await h.fire("tool_call", { toolName: "bash", toolCallId: "b_3/1", parentToolCallId: "b_3", input: { command: "echo 3a" } })).toBeUndefined();
+		await h.fire("tool_result", { toolName: "bash", toolCallId: "b_3/1", parentToolCallId: "b_3", input: { command: "echo 3a" }, content: [{ type: "text", text: "3a" }], isError: false });
+		pending.resolve(fauxAssistantMessage("Epoch 1 cliff notes"));
+		await settle();
+
+		const yieldDecision = await h.fire("tool_call", { toolName: "bash", toolCallId: "b_3/2", parentToolCallId: "b_3", input: { command: "echo 3b" } });
+		expect(yieldDecision).toMatchObject({ block: true, yield: true, reason: expect.stringContaining("bash") });
+
+		appendBatch(3, "late-arrival-preserved");
+		const swap1 = await h.turnEnd(session.buildSessionProjection().entries, 19_000, "toolUse");
+		expect(swap1?.entries[0]).toMatchObject({ type: "compaction", summary: expect.stringContaining("Epoch 1 cliff notes") });
+		session.appendCompaction(swap1.entries[0].summary, swap1.entries[0].firstKeptEntryId, 19_000, swap1.entries[0].details);
+		const afterSwap1 = JSON.stringify(session.buildSessionProjection().messages);
+		expect(afterSwap1).toContain("Epoch 1 cliff notes");
+		expect(afterSwap1).toContain("late-arrival-preserved");
+
+		// Second swap with STILL no new user prompt, adopting while idle after the run settles!
+		pending = Promise.withResolvers<ReturnType<typeof fauxAssistantMessage>>();
+		appendBatch(4, WORDS);
+		appendBatch(5, "final-batch");
+		expect(await h.turnEnd(session.buildSessionProjection().entries, 18_500, "stop")).toBeUndefined();
+		expect(forks).toHaveLength(2);
+
+		const idleCommits: any[] = [];
+		h.ctx.isIdle = () => true;
+		h.ctx.commitIdleBoundary = (drafts: any[]) => {
+			idleCommits.push(...drafts);
+			for (const d of drafts) {
+				if (d.type === "compaction") session.appendCompaction(d.summary, d.firstKeptEntryId, 18_500, d.details);
+			}
+			return true;
+		};
+		pending.resolve(fauxAssistantMessage("Epoch 2 idle cliff notes"));
+		await settle();
+		expect(idleCommits[0]).toMatchObject({ type: "compaction", summary: expect.stringContaining("Epoch 2 idle cliff notes") });
+		expect(JSON.stringify(session.buildSessionProjection().messages)).toContain("Epoch 2 idle cliff notes");
+	});
+
+	it("delegates to normal Pi compaction at the hard cap when no usable synthesis is ready", async () => {
+		const h = setup({ keepTail: false });
+		await h.fire("session_start");
+		const decision = await h.turnEnd([h.user("u", WORDS), h.assistant("a", 41_000)], 41_000);
+		expect(decision).toEqual({ compact: true });
+	});
+
+	it("captures active-branch reasoning checkpoints off-wire and restores retained ones on swap", async () => {
+		const h = setup({ checkpoints: true, keepRecentBytes: 400 });
+		const session = SessionManager.inMemory();
+		h.ctx.sessionManager = session;
+		const forkInputs: Message[][] = [];
+		h.ctx.modelRegistry.completeSimple = async (_m: unknown, c: { messages: Message[] }) => {
+			forkInputs.push(c.messages);
+			return fauxAssistantMessage("Checkpoint-aware synthesis");
+		};
+		await h.fire("session_start");
+		expect(h.route("prompt")).toMatchObject({ systemAppend: expect.stringContaining("<narrow_checkpoint>") });
+
+		session.appendMessage({ role: "system", content: "Base", timestamp: 1 });
+		session.appendMessage({ role: "user", content: "Investigate " + WORDS, timestamp: 2 });
+
+		const m1 = fauxAssistantMessage([
+			{ type: "thinking", thinking: "**Opaque**", thinkingSignature: '{"id":"rs_1"}' },
+			{ type: "text", text: "<narrow_checkpoint>Confirmed hypothesis A from logs.</narrow_checkpoint>\nChecking next." },
+		]);
+		const end1 = await h.fire("message_end", { message: m1 });
+		expect(JSON.stringify(end1?.message)).not.toContain("<narrow_checkpoint>");
+		const e1Id = session.appendMessage(end1?.message ?? m1);
+		await h.turnEnd(session.buildSessionProjection().entries, 10_000);
+		for (const ev of h.events) session.appendCustomEntry(ev.customType, ev.data);
+		h.events.length = 0;
+
+		// Record an off-branch checkpoint on a side branch, then branch back so only active-branch notes apply.
+		session.appendMessage({ role: "user", content: "abandoned branch", timestamp: 3 });
+		const sideId = session.appendMessage(fauxAssistantMessage("side"));
+		session.appendCustomEntry("pi-narrow.checkpoint", { entryId: sideId, epoch: 0, summary: "OFF_BRANCH_SECRET" });
+		session.branch(e1Id);
+		await h.fire("session_tree");
+
+		session.appendMessage({ role: "user", content: "step 2", timestamp: 4 });
+		const m2 = fauxAssistantMessage([
+			{ type: "text", text: "<narrow_checkpoint>Retained decision B in tail.</narrow_checkpoint>\n Applying fix." },
+		]);
+		const end2 = await h.fire("message_end", { message: m2 });
+		const e2Id = session.appendMessage(end2?.message ?? m2);
+		// Normal projection before swap omits checkpoints from outbound wire messages!
+		expect(JSON.stringify(session.buildSessionProjection().messages)).not.toContain("Confirmed hypothesis A");
+		expect(JSON.stringify(session.buildSessionProjection().messages)).not.toContain("Retained decision B");
+
+		await h.turnEnd(session.buildSessionProjection().entries, 18_000);
+		for (const ev of h.events) session.appendCustomEntry(ev.customType, ev.data);
+		h.events.length = 0;
+		await settle();
+		// Fork received the active-branch off-wire checkpoint note, and excluded the abandoned branch!
+		expect(JSON.stringify(forkInputs[0])).toContain("Confirmed hypothesis A");
+		expect(JSON.stringify(forkInputs[0])).not.toContain("OFF_BRANCH_SECRET");
+
+		// Adopt swap: retained entry e2 gets its checkpoint restored at its position via context_edit!
+		session.appendMessage({ role: "user", content: "continue", timestamp: 5 });
+		session.appendMessage(fauxAssistantMessage("ok"));
+		const swap = await h.turnEnd(session.buildSessionProjection().entries, 19_000);
+		for (const d of swap?.entries ?? []) {
+			if (d.type === "compaction") session.appendCompaction(d.summary, d.firstKeptEntryId, 19_000, d.details);
+			if (d.type === "context_edit") session.appendContextEdit(d.targetId, d.replacement);
+		}
+		expect(e1Id).not.toBe(e2Id);
+		const postSwapWire = JSON.stringify(session.buildSessionProjection().messages);
+		expect(postSwapWire).toContain("Checkpoint-aware synthesis");
+		expect(postSwapWire).toContain("Retained decision B");
+		expect(postSwapWire).not.toContain("OFF_BRANCH_SECRET");
 	});
 });

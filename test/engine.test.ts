@@ -19,9 +19,12 @@ import {
 	recordToolResult,
 	withReferences,
 	renderLedgerBlock,
+	extractCheckpoint,
 	saveConfig,
 	selectCut,
 	spillThresholdForTool,
+	spillToolOutput,
+	supportsEphemeralStaging,
 } from "../src/engine/index.ts";
 
 const dirs: string[] = [];
@@ -167,7 +170,7 @@ describe("ephemeral stage", () => {
 });
 
 describe("ledger and cut", () => {
-	it("counts multibyte payloads, keeps a complete exchange or none, and protects the active exchange", () => {
+	it("counts multibyte payloads, keeps a complete exchange or none, and allows cutting active runs when overlap is zero", () => {
 		const entries: WindowEntry[] = [
 			{ id: "a", messages: [{ role: "user", content: "older", timestamp: 1 }] },
 			{ id: "b", messages: [{ role: "user", content: "é", timestamp: 2 }] },
@@ -178,7 +181,7 @@ describe("ledger and cut", () => {
 		];
 		expect(selectCut(entries, 6, false)).toBe(1);
 		expect(selectCut(entries, 5, false)).toBe(3);
-		expect(selectCut(entries, 0, true)).toBe(1);
+		expect(selectCut(entries, 0, true)).toBe(3);
 		expect(selectCut(entries, 11, false)).toBe(0);
 	});
 	it("charges arguments and previews, not hidden tool details or signatures", () => {
@@ -191,7 +194,9 @@ describe("ledger and cut", () => {
 		];
 		const bytes = Buffer.byteLength('?xls{"path":"é"}xlsref:test');
 		expect(selectCut(entries, bytes, false)).toBe(0);
-		expect(selectCut(entries, bytes - 1, false)).toBe(3);
+		// 1 byte short of u+a+r still fits the completed tool batch [a, r]!
+		expect(selectCut(entries, bytes - 1, false)).toBe(1);
+		expect(selectCut(entries, 4, false)).toBe(3);
 	});
 	it("does not cut between an outstanding call and its result when a steer intervenes", () => {
 		const entries: WindowEntry[] = [
@@ -202,7 +207,8 @@ describe("ledger and cut", () => {
 				isError: false, content: [{ type: "text", text: "done" }], timestamp: 3 }] },
 		];
 		expect(selectCut(entries, 15, false)).toBe(4);
-		expect(selectCut(entries, 0, true)).toBe(0);
+		expect(selectCut(entries, 24, true)).toBe(1);
+		expect(selectCut(entries, 0, true)).toBe(4);
 	});
 	it("carries one document across repeated emergencies, not a stack of fallback ledgers", () => {
 		const ledger = createEmptyLedger();
@@ -226,5 +232,70 @@ describe("ledger and cut", () => {
 		expect(renderLedgerBlock(closeDealer(l, "d1"))).not.toContain("d1:");
 		expect(withReferences("continue", l)).toBe("continue\n\nOpen dealers: d1 1/2");
 		expect(withReferences("continue", closeDealer(l, "d1"))).toBe("continue");
+	});
+
+	it("cuts at completed tool batches within a single user prompt while preserving call/result pairs and steers", () => {
+		const batch = (n: number): WindowEntry[] => {
+			const id = `call_${n}`;
+			return [
+				{ id: `a${n}`, messages: [fauxAssistantMessage(fauxToolCall("bash", { cmd: `step-${n}` }, { id }), { stopReason: "toolUse" })] },
+				...(n === 2 ? [{ id: "steer2", messages: [{ role: "user" as const, content: "keep going", timestamp: 20 }] }] : []),
+				{ id: `r${n}`, messages: [{ role: "toolResult" as const, toolName: "bash", toolCallId: id, isError: false,
+					content: [{ type: "text" as const, text: "x".repeat(400) }], timestamp: 21 }] },
+			];
+		};
+		const entries: WindowEntry[] = [
+			{ id: "u0", messages: [{ role: "user", content: "long autonomous task", timestamp: 1 }] },
+			...batch(1),
+			...batch(2),
+			...batch(3),
+		];
+		// Overlap off during active run: cuts after batch 3 rather than pinning u0..r3 into the tail.
+		expect(selectCut(entries, 0, true)).toBe(entries.length);
+		// Budget fits only batch 3 (~430 bytes): cuts right at a3, never splitting steer2/r2 from a2.
+		expect(entries[selectCut(entries, 500, true)]?.id).toBe("a3");
+		// Budget fits batches 2 (including steer2) and 3 (~900 bytes): cuts at a2, never at steer2 or r2.
+		expect(entries[selectCut(entries, 950, true)]?.id).toBe("a2");
+	});
+
+	it("skips ephemeral read staging on prefix-bound OpenAI Responses reasoning models", () => {
+		const store = new NarrowArtifactStore(":memory:");
+		const stage = new EphemeralSliceStage({ maxTotalBytes: 49_152, ttlTurns: 2 });
+		const config = normalizeConfig({ stageReadSlices: true, readSpillThresholdBytes: 1024 });
+		const codexModel = { api: "openai-codex-responses", reasoning: true };
+		const claudeModel = { api: "anthropic-messages", reasoning: true };
+
+		expect(supportsEphemeralStaging(codexModel)).toBe(false);
+		expect(supportsEphemeralStaging(claudeModel)).toBe(true);
+
+		const codexSpill = spillToolOutput({
+			toolName: "read", input: { path: "big.ts" }, rawText: code, isError: false,
+			config, store: () => store, stage, model: codexModel,
+		});
+		expect(codexSpill?.staged).toBe(false);
+		expect(stage.render()).toBeUndefined();
+
+		const claudeSpill = spillToolOutput({
+			toolName: "read", input: { path: "big.ts" }, rawText: code, isError: false,
+			config, store: () => store, stage, model: claudeModel,
+		});
+		expect(claudeSpill?.staged).toBe(true);
+		expect(stage.render()).toContain("fn50");
+		store.close();
+	});
+
+	it("extracts <narrow_checkpoint> off assistant text while leaving signed thinking and tool calls intact", () => {
+		const call = fauxToolCall("bash", { command: "ls" }, { id: "c1" });
+		const msg = fauxAssistantMessage([
+			{ type: "thinking", thinking: "**Heading**", thinkingSignature: '{"id":"rs_1"}' },
+			{ type: "text", text: "<narrow_checkpoint>Ruled out cache drift; checking staging TTL.</narrow_checkpoint>" },
+			call,
+		], { stopReason: "toolUse" });
+		const extracted = extractCheckpoint(msg);
+		expect(extracted?.summary).toBe("Ruled out cache drift; checking staging TTL.");
+		expect(extracted?.message.content).toEqual([
+			{ type: "thinking", thinking: "**Heading**", thinkingSignature: '{"id":"rs_1"}' },
+			call,
+		]);
 	});
 });

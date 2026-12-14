@@ -21,6 +21,22 @@ export interface SpillInput {
 	/** Called only once an output is over its threshold, so the database opens on the first real spill. */
 	store: () => NarrowArtifactStore;
 	stage: EphemeralSliceStage;
+	model?: { api: string; reasoning?: boolean };
+}
+
+const PREFIX_BOUND_REASONING_APIS: ReadonlySet<string> = new Set([
+	"openai-responses",
+	"openai-codex-responses",
+	"azure-openai-responses",
+]);
+
+/**
+ * OpenAI Responses binds encrypted reasoning items to the exact preceding input prefix:
+ * expiring or moving ModelRoute.ephemeralTail causes prefix_mismatch drops on subsequent turns.
+ */
+export function supportsEphemeralStaging(model: { api: string; reasoning?: boolean } | undefined): boolean {
+	if (!model) return true;
+	return !(model.reasoning && PREFIX_BOUND_REASONING_APIS.has(model.api));
 }
 
 export interface SpillOutput {
@@ -46,8 +62,9 @@ export function spillToolOutput(i: SpillInput): SpillOutput | undefined {
 		toolName: i.toolName,
 		...(isRead && path ? { sourcePath: path, ...(i.cwd ? { cwd: i.cwd } : {}) } : {}),
 	});
+	const canStage = i.config.stageReadSlices && supportsEphemeralStaging(i.model);
 	const staged =
-		isRead && !i.isError && i.config.stageReadSlices && path
+		isRead && !i.isError && canStage && path
 			? i.stage.stage({ path, ...(i.cwd ? { cwd: i.cwd } : {}), ref: meta.ref, text: i.rawText })
 			: false;
 	const previewText = buildMechanicalPreview({

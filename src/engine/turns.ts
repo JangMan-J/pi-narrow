@@ -36,33 +36,48 @@ export function isExchangeStart(entry: WindowEntry): boolean {
 	return !entry.head && entry.messages.find(m => m.role !== "system")?.role === "user";
 }
 
+export function isToolBatchStart(entry: WindowEntry): boolean {
+	if (entry.head) return false;
+	const first = entry.messages.find(m => m.role !== "system");
+	return first?.role === "assistant" && first.content.some(block => block.type === "toolCall");
+}
+
+/** Legal retained boundary start after a compaction summary: a user prompt or a completed assistant tool batch. */
+export function isCutBoundaryStart(entry: WindowEntry): boolean {
+	return isExchangeStart(entry) || isToolBatchStart(entry);
+}
+
 /**
  * Index into the snapshot, including its end (no overlap). That same index in
  * an extended projection is the first uncovered entry, even with overlap off.
+ * Completed tool batches and user turns are both legal cuts; toolCall/toolResult
+ * pairs (including intervening steers) are never split.
  */
-export function selectCut(entries: readonly WindowEntry[], budget: number, active: boolean): number {
+export function selectCut(entries: readonly WindowEntry[], budget: number, _active = false): number {
 	let cut = entries.length;
 	let remaining = budget;
+	let sawAssistant = false;
 	const results = new Set<string>();
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i]!;
 		if (entry.head) break;
-		// A steer can appear after a call but before its result. It isn't a safe cut.
+		// A steer can appear after a call but before its result. It is not a safe cut.
 		for (let j = entry.messages.length - 1; j >= 0; j--) {
 			const message = entry.messages[j]!;
 			remaining -= replayBytes(message);
 			if (message.role === "toolResult") results.add(message.toolCallId);
 			if (message.role === "assistant") {
+				sawAssistant = true;
 				for (const block of message.content) if (block.type === "toolCall") results.delete(block.id);
 			}
 		}
-		if (results.size === 0 && isExchangeStart(entry)) {
-			if (remaining >= 0 || (active && cut === entries.length)) cut = i;
-			if (remaining < 0) break;
+		if (results.size === 0 && isCutBoundaryStart(entry)) {
+			// Never drop a trailing user prompt or steer that no assistant turn has answered yet.
+			if (remaining >= 0 || !sawAssistant) cut = i;
+			if (remaining < 0 && sawAssistant) break;
 		}
 	}
-	// A continuation without an identifiable opening has no safe active cut.
-	return active && cut === entries.length ? 0 : cut;
+	return cut;
 }
 
 /** Entry ids alone miss a context edit that replaces content at the original id. */

@@ -56,6 +56,7 @@ import {
 	normalizeConfig,
 	recordToolResult,
 	spillToolOutput,
+	supportsEphemeralStaging,
 	type SwapProbe,
 	SynthesisWindow,
 } from "./src/engine/index.ts";
@@ -185,7 +186,8 @@ export function narrowDurable(options: NarrowDurableOptions) {
 		route(req) {
 			const tail = (req.state as { narrowTail?: string } | undefined)?.narrowTail;
 			const turn = req.purpose === "prompt" || req.purpose === "continuation" || req.purpose === "retry" || req.purpose === "subagent";
-			return { model: target, thinkingLevel: req.thinkingLevel, ...(tail && turn ? { ephemeralTail: tail } : {}) };
+			const canStage = supportsEphemeralStaging(target);
+			return { model: target, thinkingLevel: req.thinkingLevel, ...(tail && turn && canStage ? { ephemeralTail: tail } : {}) };
 		},
 	};
 
@@ -285,6 +287,7 @@ export function narrowDurable(options: NarrowDurableOptions) {
 						config,
 						store: openStore,
 						stage: c.stage,
+						model: target,
 					});
 					c.ledger = recordToolResult(c.ledger, call.name, args, {
 						isError,
@@ -305,7 +308,7 @@ export function narrowDurable(options: NarrowDurableOptions) {
 					const c = await currentState(api, ctx);
 					if (!c) return undefined;
 					c.streamOptions = streamOptions;
-					const tail = config.stageReadSlices ? c.stage.render() : undefined;
+					const tail = config.stageReadSlices && supportsEphemeralStaging(target) ? c.stage.render() : undefined;
 					return tail ? attachVirtualRequestScope({ messages }, { state: { narrowTail: tail } }) : undefined;
 				},
 

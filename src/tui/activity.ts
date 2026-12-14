@@ -1,7 +1,7 @@
 import type { EntryRenderer, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { replaceControlCharacters, Text } from "@earendil-works/pi-tui";
 import {
-	blockText, EMERGENCY_MARKER, formatBytes, formatTokens, isExchangeStart, replayBytes,
+	blockText, type CheckpointData, EMERGENCY_MARKER, formatBytes, formatTokens, isExchangeStart, replayBytes,
 	type Swap, type SwapProbe, type SynthesisEvent, type WindowEntry,
 } from "../engine/index.ts";
 
@@ -11,6 +11,7 @@ export type WindowProbe = SwapProbe & { before: number; fallback: boolean };
 export type Activity =
 	| SynthesisEvent
 	| { kind: "inactive"; reason: string }
+	| { kind: "compacting"; reason: string }
 	| { kind: "adopted"; probe: WindowProbe; bytes: number; exchanges: number; refs: number }
 	| { kind: "measured"; probe: WindowProbe & { actual: number } };
 
@@ -58,6 +59,8 @@ function describe(event: Activity): { title: string; detail?: string; warning?: 
 			return { title: `Window unchanged — ${event.reason}`, warning: true };
 		case "inactive":
 			return { title: `Inactive — ${event.reason}`, warning: true };
+		case "compacting":
+			return { title: event.reason, warning: true };
 		case "adopted": {
 			const { before, estimated, fallback, epoch } = event.probe;
 			const action = fallback ? "Emergency fallback — hard ceiling reached" : "Window replaced";
@@ -89,6 +92,13 @@ export const renderActivity: EntryRenderer<Activity> = ({ data }, _, theme) => {
 	const head = theme.fg(warning ? "warning" : "accent", `${warning ? "⚠" : "◆"} Narrow · ${plain(title)}`);
 	const body = detail ? theme.fg("muted", "\n  " + plain(detail).replaceAll("\n", "\n  ")) : "";
 	return new Text(head + body, 0, 0);
+};
+
+export const renderCheckpoint: EntryRenderer<CheckpointData> = ({ data }, _, theme) => {
+	if (!data?.summary) return;
+	const head = theme.fg("dim", "◇ Reasoning");
+	const body = theme.fg("muted", "  " + plain(data.summary).replaceAll("\n", "\n  "));
+	return new Text(`${head}\n${body}`, 0, 0);
 };
 
 export function activityOf(entry: SessionEntry) {

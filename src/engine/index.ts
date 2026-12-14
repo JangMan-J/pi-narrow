@@ -1,4 +1,5 @@
 export * from "./baton.ts";
+export * from "./checkpoints.ts";
 export * from "./config.ts";
 export * from "./fit.ts";
 export * from "./ledger.ts";

@@ -32,6 +32,8 @@ export interface NarrowConfig {
   maxStageBytes: number;
   /** Turns an un-edited read slice remains in ephemeralTail (default: 2). */
   sliceTtlTurns: number;
+  /** Capture per-turn foreground reasoning checkpoints off-wire and fold active-branch notes into swaps. */
+  checkpoints: boolean;
   /** Last physical model wrapped by narrow/active so startup restores accurate capabilities. */
   lastTarget?: NarrowTargetRef;
 }
@@ -59,6 +61,7 @@ export const DEFAULT_CONFIG: NarrowConfig = {
   stageReadSlices: true,
   maxStageBytes: 49_152,
   sliceTtlTurns: 2,
+  checkpoints: false,
 };
 
 export const SOFT_CEILING_STEPS = [64_000, 80_000, 96_000, 112_000, 136_000, 160_000, 192_000, 224_000, 256_000, 350_000, 500_000] as const;
@@ -137,6 +140,7 @@ export function normalizeConfig(raw: ConfigInput | undefined): NarrowConfig {
     stageReadSlices: typeof src.stageReadSlices === "boolean" ? src.stageReadSlices : DEFAULT_CONFIG.stageReadSlices,
     maxStageBytes: clampInt(src.maxStageBytes, DEFAULT_CONFIG.maxStageBytes, 4_096, 262_144),
     sliceTtlTurns: clampInt(src.sliceTtlTurns, DEFAULT_CONFIG.sliceTtlTurns, 1, 8),
+    checkpoints: typeof src.checkpoints === "boolean" ? src.checkpoints : DEFAULT_CONFIG.checkpoints,
     ...(lastTarget ? { lastTarget } : {}),
   };
 }

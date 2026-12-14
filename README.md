@@ -15,21 +15,21 @@ replays reasoning bound to the previous prefix. The Pi version number alone does
    History holds a short mechanical preview (outline with line spans, grouped grep hits, head/errors/tail of a shell
    flood) plus `ref:<hash>`. No LLM call. `recall(ref, startLine, endLine | query)` reads exact lines back and warns
    when the live file changed since the snapshot.
-2. **Stage.** An un-edited read rides one or two requests as `ModelRoute.ephemeralTail`, never in history, so the model
-   edits from exact text without a recall round trip. A successful `edit`/`write` of that path evicts it.
-3. **Synthesize.** At 136k input tokens by default, Narrow sends one separate request to the active physical
-   model. It includes the projected conversation, system prompt, tools, prior handoff, tool evidence and
-   valid reasoning blocks. Only the fork gets the extra instruction. It cannot execute tools, and its
-   messages don't enter chat. A fork uses the provider's normal token allowance and appears under `baton`
-   in usage accounting.
-4. **Swap.** At a later boundary, Narrow checks that the covered entries still match and that the result
-   saves space and fits the physical window. It rejects incomplete output, tool calls and obsolete results.
-   With a snapshot ending at entry 500, the byte limit applies to whole recent exchanges through 500.
-   Entries 501–535 stay in order, outside the budget. An active exchange stays together even if it exceeds
-   the budget. Retained history replays visible content without reasoning tied to the old prefix.
-5. **Recover.** At the hard threshold a usable handoff can still land. Otherwise Narrow cancels the pending
-   fork and tries a local fallback at the same cut using recent requests and operational records. It doesn't wait for
-   another call. The first response after a swap supplies the actual input size for `/window status`.
+2. **Stage.** On models whose reasoning signatures are not prefix-bound, an un-edited read rides one or two requests as
+   `ModelRoute.ephemeralTail`, never in history, so the model edits from exact text without a recall round trip. A
+   successful `edit`/`write` of that path evicts it. OpenAI Responses reasoning models skip `ephemeralTail` staging
+   and use `recall` directly so encrypted reasoning items never hit `prefix_mismatch` when slices expire.
+3. **Synthesize.** At 136k input tokens by default, Narrow sends one low-effort background request to the active
+   physical model for concise cliff notes. It includes the projected conversation, system prompt, tools, prior handoff,
+   tool evidence, valid reasoning blocks, and any active-branch reasoning checkpoints. It cannot execute tools, and its
+   messages don't enter chat. Usage appears under `baton`.
+4. **Swap.** As soon as a synthesis is ready, Narrow yields any remaining calls in an active tool batch or `codemode`
+   script cleanly after the current call finishes, or commits immediately if the session has settled idle. Completed
+   tool batches and user turns are both legal cuts, so long autonomous runs can swap repeatedly without waiting for a
+   new user prompt. Entries arriving after the snapshot stay verbatim outside the overlap budget.
+5. **Recover.** At the hard threshold a usable synthesis still lands. Without one, the stock Pi extension cancels any
+   pending fork and triggers Pi's visible automatic compaction without aborting the active run (while `durable` uses
+   its deterministic run-start fallback).
 
 ### Editing the handoff
 
@@ -79,7 +79,8 @@ Install the npm release in the fork with `pi install npm:@jangmanj/pi-narrow`. F
 /narrow tail 128k          overlap in bytes (128k = 128 KiB); tail off disables optional overlap
 /narrow output 8192        synthesis output token budget
 /narrow spill on|off       /narrow stage on|off
-/narrow swap               prepare now; adopt at a later turn boundary
+/narrow checkpoints on|off capture per-turn reasoning summaries off-wire for TUI and swaps
+/narrow swap               prepare now; adopt as soon as ready
 /window                    inspector and controls; /window refs lists stored artifacts
 /window activity           current branch’s timeline, token totals and estimated synthesis cost
 /window synthesis          last completed handoff, even if Narrow later discarded it
@@ -137,7 +138,8 @@ keeps that message verbatim and waits for later history to accumulate before cut
 | `synthesisMaxTokens` | 8192 | output budget (including reasoning where applicable), capped by the model |
 | `spillEnabled`, `spillThresholdBytes` | true, 6 KiB | default per-tool threshold |
 | `readSpillThresholdBytes`, `searchSpillThresholdBytes` | 8 KiB, 4 KiB | read / grep-find-ls |
-| `stageReadSlices`, `maxStageBytes`, `sliceTtlTurns` | true, 48 KiB, 2 | ephemeral working set |
+| `stageReadSlices`, `maxStageBytes`, `sliceTtlTurns` | true, 48 KiB, 2 | ephemeral working set (skipped on prefix-bound OpenAI Responses reasoning models) |
+| `checkpoints` | false | capture per-turn foreground reasoning notes off-wire into TUI and active-branch swaps |
 
 Ceilings are clamped to the physical model's window (soft at most 70%, hard at most 82%).
 
