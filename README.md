@@ -5,9 +5,12 @@ The active model writes a handoff in the background while you keep working. Afte
 sees one handoff, the recent exchanges that fit the overlap budget, and anything that arrived while
 the handoff was being written. Pi keeps the session ID and full transcript.
 
-Use Node 22.19.0 or later and Pi fork release `next-63fd68746595` or a build containing
-[`0b690fffb`](https://github.com/JangMan-J/pi/commit/0b690fffb). The older `c63297e48080` build
-replays reasoning bound to the previous prefix. The Pi version number alone does not identify the fix.
+Use Node 22.19.0 or later and Pi fork release `next-1a5a1a44da0b` or a build containing
+[`0d15e68d0`](https://github.com/JangMan-J/pi/commit/0d15e68d0) and
+[`b696d8051`](https://github.com/JangMan-J/pi/commit/b696d8051): the first stops Codex WebSocket
+continuation after provider input transformations, the second adds batch yield, idle boundary commit
+and boundary-triggered compaction. The older `c63297e48080` build replays reasoning bound to the
+previous prefix. The Pi version number alone does not identify these fixes.
 
 ## What it does
 

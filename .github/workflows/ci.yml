@@ -42,7 +42,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: JangMan-J/pi
-          ref: 63fd687465954d9e82b17a81f1abdc6f027faf0a
+          ref: 1a5a1a44da0b2a1324db55b5109b236ad4fb9866
           path: pi
           persist-credentials: false
       - name: Read the supported Node floor
