@@ -865,10 +865,10 @@ describe("extension turn_end swap", () => {
 		]);
 		const end1 = await h.fire("message_end", { message: m1 });
 		expect(JSON.stringify(end1?.message)).not.toContain("<narrow_checkpoint>");
+		for (const ev of h.events.splice(0)) session.appendCustomEntry(ev.customType, ev.data);
 		const e1Id = session.appendMessage(end1?.message ?? m1);
 		await h.turnEnd(session.buildSessionProjection().entries, 10_000);
-		for (const ev of h.events) session.appendCustomEntry(ev.customType, ev.data);
-		h.events.length = 0;
+		for (const ev of h.events.splice(0)) session.appendCustomEntry(ev.customType, ev.data);
 
 		// Record an off-branch checkpoint on a side branch, then branch back so only active-branch notes apply.
 		session.appendMessage({ role: "user", content: "abandoned branch", timestamp: 3 });
@@ -882,6 +882,7 @@ describe("extension turn_end swap", () => {
 			{ type: "text", text: "<narrow_checkpoint>Retained decision B in tail.</narrow_checkpoint>\n Applying fix." },
 		]);
 		const end2 = await h.fire("message_end", { message: m2 });
+		for (const ev of h.events.splice(0)) session.appendCustomEntry(ev.customType, ev.data);
 		const e2Id = session.appendMessage(end2?.message ?? m2);
 		// Normal projection before swap omits checkpoints from outbound wire messages!
 		expect(JSON.stringify(session.buildSessionProjection().messages)).not.toContain("Confirmed hypothesis A");

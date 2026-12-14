@@ -6,15 +6,16 @@ export const CHECKPOINT_OPEN = "<narrow_checkpoint>";
 export const CHECKPOINT_CLOSE = "</narrow_checkpoint>";
 
 export const CHECKPOINT_SYSTEM_APPEND =
-	"On each assistant turn (both tool-call turns and replies), start your response with <narrow_checkpoint>1-3 concise sentences summarizing your reasoning, key findings, decisions, or ruled-out paths for this step</narrow_checkpoint> before any tool call or visible text. It is captured as an internal reasoning note and stripped from user-facing prose, so do not refer to it outside the tag.";
+	"# Reasoning checkpoints (required on every assistant response)\nOn EVERY assistant turn (every tool-call turn and every reply to the user), output exactly 1-3 concise sentences summarizing your current reasoning, findings, decisions, or ruled-out paths enclosed in <narrow_checkpoint>...</narrow_checkpoint>. Emit the <narrow_checkpoint> block FIRST, before any tool call or visible prose. Never omit the block on any turn. It is captured as an internal reasoning note and stripped from user-facing prose, so do not refer to it outside the tag.";
 
 export interface CheckpointData {
-	entryId: string;
+	/** Optional explicit target entry ID; when omitted (appended in message_end), binds to the immediately following assistant entry. */
+	entryId?: string;
 	epoch: number;
 	summary: string;
 }
 
-function splitCheckpointText(text: string): { rest: string; notes: string[] } {
+export function splitCheckpointText(text: string): { rest: string; notes: string[] } {
 	let kept = "";
 	const notes: string[] = [];
 	let cursor = text;
@@ -30,6 +31,12 @@ function splitCheckpointText(text: string): { rest: string; notes: string[] } {
 	}
 	if (notes.length === 0) return { rest: text, notes };
 	return { rest: (kept + cursor).replace(/^\s+/, ""), notes };
+}
+
+/** Strip in-flight <narrow_checkpoint> tags from assistant markdown while streaming; message_end renders ◇ Reasoning once above the turn. */
+export function transformStreamingCheckpointMarkdown(markdown: string): string {
+	if (!markdown.includes(CHECKPOINT_OPEN)) return markdown;
+	return splitCheckpointText(markdown).rest;
 }
 
 /**
@@ -65,27 +72,54 @@ export function extractCheckpoint(
 	};
 }
 
+interface BranchLikeEntry {
+	id?: string;
+	type: string;
+	customType?: string;
+	data?: unknown;
+	message?: { role?: string };
+}
+
 /**
  * Read checkpoint notes whose target assistant entry ID lies on the active branch.
- * Scanning all session entries filtered by active branch IDs preserves a turn's note
- * even when the user branches directly at that assistant node in /tree.
+ * Entries appended during message_end sit immediately before their assistant message entry on the branch;
+ * entries carrying an explicit entryId are matched against active branch IDs.
  */
 export function readBranchCheckpoints(
-	branch: ReadonlyArray<{ id?: string; type: string; customType?: string; data?: unknown }>,
-	allEntries?: ReadonlyArray<{ id?: string; type: string; customType?: string; data?: unknown }>,
+	branch: ReadonlyArray<BranchLikeEntry>,
+	allEntries?: ReadonlyArray<BranchLikeEntry>,
 ): Map<string, string> {
 	const activeIds = new Set<string>();
 	for (const entry of branch) {
 		if (typeof entry.id === "string") activeIds.add(entry.id);
 	}
-	const source = allEntries && allEntries.length > 0 ? allEntries : branch;
 	const map = new Map<string, string>();
-	for (const entry of source) {
-		if (entry.type !== "custom" || entry.customType !== CHECKPOINT_ENTRY || !entry.data) continue;
-		const data = entry.data as Partial<CheckpointData>;
-		if (typeof data.entryId !== "string" || typeof data.summary !== "string" || !data.summary.trim()) continue;
-		if (activeIds.size > 0 && !activeIds.has(data.entryId)) continue;
-		map.set(data.entryId, data.summary.trim());
+	let pendingSummary: string | undefined;
+	for (const entry of branch) {
+		if (entry.type === "custom" && entry.customType === CHECKPOINT_ENTRY && entry.data) {
+			const data = entry.data as Partial<CheckpointData>;
+			if (typeof data.summary === "string" && data.summary.trim()) {
+				if (typeof data.entryId === "string") {
+					if (activeIds.size === 0 || activeIds.has(data.entryId)) map.set(data.entryId, data.summary.trim());
+				} else {
+					pendingSummary = data.summary.trim();
+				}
+			}
+			continue;
+		}
+		if (pendingSummary !== undefined && entry.type === "message" && entry.message?.role === "assistant" && typeof entry.id === "string") {
+			map.set(entry.id, pendingSummary);
+			pendingSummary = undefined;
+		}
+	}
+	if (allEntries && allEntries.length > 0) {
+		for (const entry of allEntries) {
+			if (entry.type !== "custom" || entry.customType !== CHECKPOINT_ENTRY || !entry.data) continue;
+			const data = entry.data as Partial<CheckpointData>;
+			if (typeof data.entryId !== "string" || typeof data.summary !== "string" || !data.summary.trim()) continue;
+			if (activeIds.size > 0 && !activeIds.has(data.entryId)) continue;
+			if (!map.has(data.entryId)) map.set(data.entryId, data.summary.trim());
+		}
 	}
 	return map;
 }

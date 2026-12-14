@@ -43,6 +43,7 @@ import {
 	type Swap,
 	swapErrorPct,
 	SynthesisWindow,
+	transformStreamingCheckpointMarkdown,
 	type WindowEntry,
 } from "./src/engine/index.ts";
 
@@ -76,6 +77,10 @@ export default function piNarrow(pi: ExtensionAPI) {
 
 	pi.registerEntryRenderer(ACTIVITY, renderActivity);
 	pi.registerEntryRenderer(CHECKPOINT_ENTRY, renderCheckpoint);
+	pi.registerMarkdownTransformer?.(
+		(markdown) => (config.enabled && config.checkpoints ? transformStreamingCheckpointMarkdown(markdown) : markdown),
+		{ messageTypes: ["assistant"] },
+	);
 	const appendSafe = (customType: string, data: unknown) => {
 		try {
 			pi.appendEntry(customType, data);
@@ -288,15 +293,19 @@ export default function piNarrow(pi: ExtensionAPI) {
 	});
 
 	// Consume staged slices and extract off-wire reasoning checkpoints on a finished assistant reply.
+	// Appending CHECKPOINT_ENTRY here (before message_end finishes) splices ◇ Reasoning above the
+	// assistant reply and its tool calls in InteractiveMode before tools start executing.
 	pi.on("message_end", (event, ctx) => {
 		latestCtx = ctx;
 		if (!config.enabled || !isNarrowSelected(ctx) || event.message.role !== "assistant") return;
 		const assistant = event.message as AssistantMessage;
-		if (assistant.stopReason !== "error" && assistant.stopReason !== "aborted") stage.advanceTurn();
-		if (!config.checkpoints) return;
+		const ok = assistant.stopReason !== "error" && assistant.stopReason !== "aborted";
+		if (ok) stage.advanceTurn();
+		if (!config.checkpoints || !ok) return;
 		const extracted = extractCheckpoint(assistant);
 		if (!extracted) return;
 		pendingCheckpointSummary = extracted.summary;
+		appendSafe(CHECKPOINT_ENTRY, { epoch: ledger.epoch, summary: extracted.summary });
 		return { message: extracted.message };
 	});
 
@@ -486,9 +495,6 @@ export default function piNarrow(pi: ExtensionAPI) {
 		if (!isNarrowSelected(ctx) || !config.enabled || event.message.role !== "assistant") return;
 		const msg = event.message;
 		if (msg.stopReason === "error" || msg.stopReason === "aborted") return;
-		if (capturedNote && event.messageEntryId) {
-			appendSafe(CHECKPOINT_ENTRY, { entryId: event.messageEntryId, epoch: ledger.epoch, summary: capturedNote });
-		}
 		ledger = { ...ledger, turnCount: ledger.turnCount + 1 };
 		const tokens = msg.usage.input + msg.usage.cacheRead + msg.usage.cacheWrite;
 		if (tokens <= 0) return;

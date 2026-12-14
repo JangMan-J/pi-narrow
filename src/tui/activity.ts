@@ -98,7 +98,7 @@ export const renderCheckpoint: EntryRenderer<CheckpointData> = ({ data }, _, the
 	if (!data?.summary) return;
 	const head = theme.fg("dim", "◇ Reasoning");
 	const body = theme.fg("muted", "  " + plain(data.summary).replaceAll("\n", "\n  "));
-	return new Text(`${head}\n${body}`, 0, 0);
+	return new Text(`${head}\n${body}`, 1, 0);
 };
 
 export function activityOf(entry: SessionEntry) {
