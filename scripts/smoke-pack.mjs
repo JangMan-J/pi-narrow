@@ -33,6 +33,10 @@ async function verifyConsumer(name) {
   const durable = await import(name + "/durable");
   assert.equal(typeof stock.default, "function");
   assert.equal(engine.parseTokenCount("1k"), 1000);
+  const prompt = readFileSync(join(installed, "synthesis.md"), "utf8");
+  assert.match(prompt, /Return only the handoff/);
+  assert.equal(engine.synthesisPrompt(), prompt);
+  assert.equal(readFileSync(join(process.env.PI_CODING_AGENT_DIR, "narrow", "synthesis.md"), "utf8"), prompt);
   assert.equal(typeof durable.narrowDurable, "function");
   console.log(name + "@" + manifest.version + " passed: recall, /narrow, /window, and all three JavaScript exports.");
 }

@@ -1,4 +1,4 @@
-import { formatBytes, formatTokens } from "./config.ts";
+import { formatBytes } from "./config.ts";
 import type { ArtifactMeta } from "./store.ts";
 
 export interface ReadRecord {
@@ -33,17 +33,6 @@ export interface MechanicalLedger {
 	recentRefs: ArtifactMeta[];
 	recentErrors: string[];
 	openDealers: Record<string, DealerFamiliarity>;
-	lastProseDigest?: string;
-}
-
-export interface RawTurn {
-	id: string;
-	role: "user" | "assistant" | "toolResult" | "other";
-	text: string;
-	toolCalls?: Array<{ name: string; label?: string }>;
-	estimatedTokens: number;
-	/** True where a cut may begin: a user message (never between a tool call and its result). */
-	safeCutPoint: boolean;
 }
 
 export function createEmptyLedger(): MechanicalLedger {
@@ -137,92 +126,6 @@ export function closeDealer(ledger: MechanicalLedger, dealerId: string): Mechani
 	return { ...ledger, openDealers };
 }
 
-/**
- * Choose where a swap cuts. keepTail=false: no tail (firstKeptId null, clean baton).
- * keepTail=true: keep roughly keepRecentTokens, starting at a user message.
- */
-export function selectCut(
-	turns: readonly RawTurn[],
-	keepTail: boolean,
-	keepRecentTokens: number,
-): { firstKeptId: string | null; aged: readonly RawTurn[]; keptTokens: number; totalTokens: number } {
-	const totalTokens = turns.reduce((s, t) => s + t.estimatedTokens, 0);
-	if (!keepTail || turns.length === 0) return { firstKeptId: null, aged: turns, keptTokens: 0, totalTokens };
-
-	let kept = 0;
-	let cut = -1;
-	for (let i = turns.length - 1; i >= 0; i--) {
-		kept += turns[i]!.estimatedTokens;
-		if (turns[i]!.safeCutPoint && kept >= keepRecentTokens) {
-			cut = i;
-			break;
-		}
-	}
-	// Never cut at index 0 (nothing aged out) — fall back to a clean baton.
-	if (cut <= 0) return { firstKeptId: null, aged: turns, keptTokens: 0, totalTokens };
-	return {
-		firstKeptId: turns[cut]!.id,
-		aged: turns.slice(0, cut),
-		keptTokens: turns.slice(cut).reduce((s, t) => s + t.estimatedTokens, 0),
-		totalTokens,
-	};
-}
-
-/**
- * Where a swap keeps from. The prose digest covers every turn up to `preparedThroughId`; the verbatim tail must
- * cover everything after it, so nothing falls in the gap. That means keeping from the first turn after the prep,
- * except never starting on a tool result (its call is in the prepared-through assistant turn, which starts the tail
- * instead). Mid-run, the current exchange's user message is kept too, so a long request is never left to a clipped
- * prose summary. With no prep at all (burst fallback) there is nothing to be complementary to: keep the current
- * exchange mid-run, otherwise a clean baton.
- */
-export function chooseKeepFrom(o: {
-	stagedFirstKeptId: string | null;
-	preparedThroughId?: string;
-	turns: readonly RawTurn[];
-	midRun: boolean;
-}): string | null {
-	if (o.stagedFirstKeptId) return o.stagedFirstKeptId;
-	const at = o.preparedThroughId ? o.turns.findIndex((t) => t.id === o.preparedThroughId) : -1;
-	let idx: number | undefined;
-	if (at >= 0 && at + 1 < o.turns.length) {
-		idx = o.turns[at + 1]!.role === "toolResult" ? at : at + 1;
-	}
-	if (o.midRun) {
-		const lastUser = o.turns.findLastIndex((t) => t.role === "user");
-		if (lastUser >= 0) idx = idx === undefined ? lastUser : Math.min(idx, lastUser);
-	}
-	return idx === undefined ? null : o.turns[idx]!.id;
-}
-
-/** Prose only: user and assistant text plus tiny call markers. Tool output and thinking never reach the helper. */
-export function buildProseTranscript(aged: readonly RawTurn[], maxChars = 48_000): string {
-	const lines: string[] = [];
-	for (const t of aged) {
-		if (t.role === "user" && t.text.trim()) lines.push(`USER: ${clip(t.text, 2400)}`);
-		else if (t.role === "assistant") {
-			const marks = t.toolCalls?.length ? ` [${t.toolCalls.map((c) => (c.label ? `${c.name}(${c.label})` : c.name)).join(", ")}]` : "";
-			if (t.text.trim() || marks) lines.push(`ASSISTANT: ${clip(t.text, 2400)}${marks}`);
-		}
-	}
-	const joined = lines.join("\n\n");
-	return joined.length <= maxChars ? joined : `... [earlier prose truncated] ...\n\n${joined.slice(-maxChars)}`;
-}
-
-export function buildBatonPrompts(previousDigest: string | undefined, prose: string): { systemPrompt: string; userPrompt: string } {
-	const systemPrompt = [
-		"You maintain a tight conversational baton digest for a sliding-window session.",
-		"Summarize STRICTLY the human<->assistant prose: user intent, corrections, preferences, rejected alternatives, agreed trade-offs, open questions.",
-		"Do NOT list file paths, commit SHAs, ref:<hash> IDs, line numbers, or live task/dealer statuses; deterministic code renders those separately.",
-		"Dense markdown bullets, 150-380 words, no preamble.",
-	].join(" ");
-	const parts: string[] = [];
-	if (previousDigest?.trim()) parts.push(`## Prior Digest\n${previousDigest.trim()}`);
-	parts.push(`## Aged-Out Prose To Fold In\n${prose || "(none)"}`);
-	parts.push("Return the updated digest only.");
-	return { systemPrompt, userPrompt: parts.join("\n\n") };
-}
-
 export function renderLedgerBlock(ledger: MechanicalLedger): string {
 	const out: string[] = ["### Mechanical Ledger (exact)"];
 	const dealers = Object.values(ledger.openDealers);
@@ -251,30 +154,24 @@ export function renderLedgerBlock(ledger: MechanicalLedger): string {
 	return out.join("\n");
 }
 
-export function renderBatonSummary(opts: {
-	ledger: MechanicalLedger;
-	proseDigest: string;
-	epoch: number;
-	tokensBefore: number;
-	keptTokens: number;
-	fallback?: boolean;
-}): string {
-	const mode = opts.fallback ? "burst-fallback" : `epoch ${opts.epoch}`;
-	const tail = opts.keptTokens > 0 ? `kept ~${formatTokens(opts.keptTokens)} tail` : "clean baton";
+/** Attach only exact handles and live operations; the document owns the narrative. */
+export function withReferences(document: string, ledger: MechanicalLedger): string {
+	const refs = ledger.recentRefs.map(r => `ref:${r.ref}`).filter(ref => !document.includes(ref));
+	const dealers = Object.values(ledger.openDealers).map(d => `${d.dealerId} ${d.acceptedCount}/${d.milestones.length}`);
 	return [
-		`<!-- pi-narrow ${mode} • before ${formatTokens(opts.tokensBefore)} • ${tail} -->`,
-		renderLedgerBlock(opts.ledger),
-		"### Conversational Prose Digest",
-		opts.proseDigest.trim() || "- (no prior prose constraints)",
+		document,
+		...(refs.length ? [`Recall: ${refs.join(" ")}`] : []),
+		...(dealers.length ? [`Open dealers: ${dealers.join(", ")}`] : []),
 	].join("\n\n");
 }
 
-export function fallbackProse(ledger: MechanicalLedger, recentUserPrompts: readonly string[]): string {
-	const parts: string[] = [];
-	if (ledger.lastProseDigest?.trim()) parts.push(ledger.lastProseDigest.trim());
-	if (recentUserPrompts.length) {
-		parts.push("- **Recent user requests (verbatim, helper had not finished):**");
-		for (const p of recentUserPrompts.slice(-3)) parts.push(`  - ${clip(p, 260)}`);
-	}
-	return parts.length ? parts.join("\n") : "- Burst fallback swapped before the prose helper finished; files/refs preserved above.";
+export function emergencySummary(ledger: MechanicalLedger, previous: string | undefined, users: string[]): string {
+	const marker = "<!-- pi-narrow burst-fallback -->";
+	// Keep the last synthesis once; rebuild emergency state from the current window.
+	return [
+		previous?.split(marker, 1)[0]?.trim(),
+		marker,
+		...users.slice(-3).map(text => `User: ${clip(text, 260)}`),
+		renderLedgerBlock(ledger),
+	].filter(Boolean).join("\n\n");
 }

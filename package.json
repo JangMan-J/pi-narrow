@@ -1,7 +1,7 @@
 {
   "name": "@jangmanj/pi-narrow",
   "version": "0.1.0",
-  "description": "Virtualize any selected Pi model with a zero-delay <256k sliding window, Muse Ember prose baton, and SQLite-spilled tool artifacts",
+  "description": "A sliding Pi context window with asynchronous same-model synthesis and SQLite-spilled tool artifacts",
   "license": "MIT",
   "author": "JangMan-J",
   "repository": {
@@ -19,6 +19,7 @@
   "files": [
     "index.ts",
     "durable.ts",
+    "synthesis.md",
     "src",
     "dist",
     "README.md",
@@ -57,7 +58,7 @@
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": ">=1.9.1",
-    "@earendil-works/pi-coding-agent": ">=1.9.1",
+    "@earendil-works/pi-coding-agent": ">=1.10.0",
     "@earendil-works/pi-durable": ">=1.9.1",
     "@earendil-works/pi-schema": ">=1.9.1",
     "@earendil-works/pi-tui": ">=1.9.1",

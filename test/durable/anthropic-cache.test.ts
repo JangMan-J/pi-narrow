@@ -48,7 +48,7 @@ it.each(["narrow", "disabled", "physical"])("handles the native Anthropic first-
 	models.setProvider(anthropicProvider());
 	const target = models.getModel("anthropic", "claude-opus-4-8")!;
 	const narrow = narrowDurable({ target, dbPath: ":memory:", config: {
-		enabled: mode !== "disabled", keepTail: true, softCeilingTokens: 16_000, hardCeilingTokens: 28_000, keepRecentTokens: 4_000,
+		enabled: mode !== "disabled", keepTail: true, softCeilingTokens: 16_000, hardCeilingTokens: 28_000, keepRecentBytes: 20_000,
 	} });
 	const registry = createRegistry();
 	registry.install(narrow.extension);
@@ -79,7 +79,7 @@ it.each(["narrow", "disabled", "physical"])("handles the native Anthropic first-
 		expect(sent.map((request) => request.thread?.type)).toEqual(["create", "continue", "continue"]);
 		expect(sent[2]!.messages).toHaveLength(1);
 		if (mode === "narrow") {
-			await send("Continue."); // the retained 25-block turn and its answer straddle the 4k tail boundary
+			await send("Continue."); // the 25-block turn and its answer fit the byte budget together
 			expect(narrow.inspect(root.id).epoch).toBe(1);
 			const reset = sent[3]!;
 			expect(reset.thread?.type).toBe("create");

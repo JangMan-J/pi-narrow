@@ -1,47 +1,79 @@
-import { estimateTextTokens, type RawTurn } from "./ledger.ts";
+import { createHash } from "node:crypto";
+import type { Message } from "@earendil-works/pi-ai";
 
-/** Text of a message `content`: a string, or the text blocks of a block array. Everything else is ignored. */
+/** The contribution after context edits, not the raw session record. */
+export interface WindowEntry {
+	id: string;
+	messages: readonly Message[];
+	/** A prior compaction/reset participates in the fork but cannot enter the overlap. */
+	head?: boolean;
+}
+
 export function blockText(content: unknown): string {
 	if (typeof content === "string") return content;
 	if (!Array.isArray(content)) return "";
-	const out: string[] = [];
-	for (const b of content as Array<Record<string, unknown>>) {
-		if (b.type === "text" && typeof b.text === "string") out.push(b.text);
-	}
-	return out.join("\n");
+	return content.filter(b => b.type === "text").map(b => b.text).join("\n");
 }
 
-type AnyMessage = { role?: string; content?: unknown };
+/** Measure replayable payload, excluding provider signatures, usage and tool details. */
+export function replayBytes(m: Message): number {
+	if (m.role === "system") return 0;
+	if (typeof m.content === "string") return Buffer.byteLength(m.content);
+	let bytes = m.role === "toolResult" ? Buffer.byteLength(m.toolCallId + m.toolName) : 0;
+	for (const block of m.content) {
+		switch (block.type) {
+			case "text": bytes += Buffer.byteLength(block.text); break;
+			case "image": bytes += Buffer.byteLength(block.data); break;
+			case "toolCall":
+				bytes += Buffer.byteLength(block.id + block.name + JSON.stringify(block.arguments));
+				break;
+		}
+	}
+	return bytes;
+}
 
-function defaultEstimate(m: unknown): number {
-	const msg = m as AnyMessage;
-	const text = blockText(msg.content);
-	const blocks = Array.isArray(msg.content) ? (msg.content as Array<Record<string, unknown>>) : [];
-	const extra = blocks.filter((b) => b.type === "toolCall" || b.type === "thinking").reduce((n, b) => n + JSON.stringify(b).length, 0);
-	return estimateTextTokens(text) + Math.ceil(extra / 4);
+export function isExchangeStart(entry: WindowEntry): boolean {
+	return !entry.head && entry.messages.find(m => m.role !== "system")?.role === "user";
 }
 
 /**
- * One RawTurn for the model messages one history entry contributes. Only a user message is a safe place to cut;
- * tool results carry no prose and an assistant turn lists its tool calls as tiny markers.
+ * Index into the snapshot, including its end (no overlap). That same index in
+ * an extended projection is the first uncovered entry, even with overlap off.
  */
-export function turnFromMessages(id: string, messages: readonly unknown[], estimate: (m: unknown) => number = defaultEstimate): RawTurn {
-	const first = (messages[0] ?? {}) as AnyMessage;
-	const estimatedTokens = messages.reduce<number>((n, m) => n + estimate(m), 0);
-	if (first.role === "user") {
-		return { id, role: "user", text: blockText(first.content), estimatedTokens, safeCutPoint: true };
+export function selectCut(entries: readonly WindowEntry[], budget: number, active: boolean): number {
+	let cut = entries.length;
+	let remaining = budget;
+	const results = new Set<string>();
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i]!;
+		if (entry.head) break;
+		// A steer can appear after a call but before its result. It isn't a safe cut.
+		for (let j = entry.messages.length - 1; j >= 0; j--) {
+			const message = entry.messages[j]!;
+			remaining -= replayBytes(message);
+			if (message.role === "toolResult") results.add(message.toolCallId);
+			if (message.role === "assistant") {
+				for (const block of message.content) if (block.type === "toolCall") results.delete(block.id);
+			}
+		}
+		if (results.size === 0 && isExchangeStart(entry)) {
+			if (remaining >= 0 || (active && cut === entries.length)) cut = i;
+			if (remaining < 0) break;
+		}
 	}
-	if (first.role === "assistant") {
-		const blocks = Array.isArray(first.content) ? (first.content as Array<Record<string, unknown>>) : [];
-		const toolCalls = blocks
-			.filter((b) => b.type === "toolCall")
-			.map((b) => {
-				const args = (b.arguments ?? {}) as Record<string, unknown>;
-				const label = typeof args.path === "string" ? args.path : undefined;
-				return { name: String(b.name), ...(label ? { label } : {}) };
-			});
-		return { id, role: "assistant", text: blockText(blocks), toolCalls, estimatedTokens, safeCutPoint: false };
+	// A continuation without an identifiable opening has no safe active cut.
+	return active && cut === entries.length ? 0 : cut;
+}
+
+/** Entry ids alone miss a context edit that replaces content at the original id. */
+export function prefixHash(entries: readonly WindowEntry[], count = entries.length): string {
+	const hash = createHash("sha256");
+	for (const entry of entries.slice(0, count)) {
+		hash.update(JSON.stringify([entry.id, entry.head, entry.messages.map(m => {
+			if (m.role === "system") return m;
+			if (m.role === "toolResult") return [m.role, m.toolCallId, m.toolName, m.isError, m.content];
+			return [m.role, m.content];
+		})]));
 	}
-	if (first.role === "toolResult") return { id, role: "toolResult", text: "", estimatedTokens, safeCutPoint: false };
-	return { id, role: "other", text: "", estimatedTokens: 0, safeCutPoint: false };
+	return hash.digest("hex");
 }

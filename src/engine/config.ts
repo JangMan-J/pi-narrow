@@ -2,36 +2,22 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
-export type BatonThinkingLevel = "off" | "minimal" | "low";
-
 export interface NarrowTargetRef {
   provider: string;
   id: string;
 }
 
 export interface NarrowConfig {
-  version: 1;
+  version: 2;
   /** Whether /narrow active-model virtualization and window management are enabled. */
   enabled: boolean;
-  /** Token ceiling where background prose baton preparation starts (default: 136_000). */
   softCeilingTokens: number;
-  /** Verbatim recent tail kept across baton swaps when keepTail is true (default: 30_000). */
-  keepRecentTokens: number;
-  /** Hard burst ceiling where zero-LLM deterministic fallback swaps immediately (default: 180_000). */
   hardCeilingTokens: number;
-  /** True passes head: firstKeptId (keeps ~keepRecentTokens tail); false omits head (~4k clean baton). */
+  /** UTF-8 bytes of whole exchanges overlapping the synthesis snapshot. */
+  keepRecentBytes: number;
   keepTail: boolean;
-  /**
-   * Background prose baton helper spec:
-   * - "<provider>/<modelId>" (default: "meta/muse-ember-1.0")
-   * - "same" (active physical model)
-   * - "auto" (cheapest/fastest chat model on the active provider, fallback to active)
-   */
-  batonModel: string;
-  /** Thinking level for the background baton helper (default: "off"). */
-  batonThinkingLevel: BatonThinkingLevel;
-  /** Max output tokens for the prose baton digest (default: 1200). */
-  batonMaxTokens: number;
+  /** Output budget, including reasoning on models that count it. */
+  synthesisMaxTokens: number;
   /** Enable pre-commit SQLite spilling of large tool outputs. */
   spillEnabled: boolean;
   /** Default byte threshold for general tool outputs (bash, MCP, etc. — default: 6144). */
@@ -50,18 +36,22 @@ export interface NarrowConfig {
   lastTarget?: NarrowTargetRef;
 }
 
-export const DEFAULT_BATON_MODEL = "meta/muse-ember-1.0";
+export type ConfigInput = Partial<Omit<NarrowConfig, "version">> & {
+  version?: 1 | 2;
+  keepRecentTokens?: number;
+  batonMaxTokens?: number;
+  batonModel?: string;
+  batonThinkingLevel?: string;
+};
 
 export const DEFAULT_CONFIG: NarrowConfig = {
-  version: 1,
+  version: 2,
   enabled: true,
   softCeilingTokens: 136_000,
-  keepRecentTokens: 30_000,
+  keepRecentBytes: 120_000,
   hardCeilingTokens: 180_000,
   keepTail: true,
-  batonModel: DEFAULT_BATON_MODEL,
-  batonThinkingLevel: "off",
-  batonMaxTokens: 1_200,
+  synthesisMaxTokens: 8_192,
   spillEnabled: true,
   spillThresholdBytes: 6_144,
   readSpillThresholdBytes: 8_192,
@@ -72,10 +62,10 @@ export const DEFAULT_CONFIG: NarrowConfig = {
 };
 
 export const SOFT_CEILING_STEPS = [64_000, 80_000, 96_000, 112_000, 136_000, 160_000, 192_000, 224_000, 256_000, 350_000, 500_000] as const;
-export const TAIL_TOKENS_STEPS = [12_000, 20_000, 24_000, 30_000, 40_000, 48_000, 60_000, 80_000, 112_000] as const;
+export const TAIL_BYTES_STEPS = [16_384, 32_768, 65_536, 120_000, 131_072, 262_144, 524_288, 1_048_576] as const;
+export const SYNTHESIS_STEPS = [1_024, 2_048, 4_096, 8_192, 16_384, 32_768] as const;
 export const HARD_CEILING_STEPS = [112_000, 148_000, 164_000, 180_000, 210_000, 256_000, 320_000, 450_000, 650_000] as const;
 export const SPILL_BYTES_STEPS = [2_048, 4_096, 6_144, 8_192, 12_288, 16_384, 32_768, 65_536] as const;
-export const BATON_THINKING_STEPS: readonly BatonThinkingLevel[] = ["off", "minimal", "low"];
 
 export function defaultAgentDir(env: Record<string, string | undefined> = process.env): string {
   const configured = env.PI_CODING_AGENT_DIR?.trim();
@@ -100,25 +90,16 @@ function clampInt(value: unknown, fallback: number, min: number, max: number): n
   return Math.max(min, Math.min(max, Math.round(value)));
 }
 
-export function normalizeConfig(raw: Partial<NarrowConfig> | undefined): NarrowConfig {
+export function normalizeConfig(raw: ConfigInput | undefined): NarrowConfig {
   const src = raw ?? {};
   const softCeilingTokens = clampInt(src.softCeilingTokens, DEFAULT_CONFIG.softCeilingTokens, 16_000, 900_000);
-  const keepRecentTokens = clampInt(
-    src.keepRecentTokens,
-    DEFAULT_CONFIG.keepRecentTokens,
-    2_000,
-    Math.max(4_000, softCeilingTokens - 8_000),
-  );
+  // V1 estimated four characters per token. Convert once, on the next settings save.
+  const legacyBytes = typeof src.keepRecentTokens === "number" ? src.keepRecentTokens * 4 : undefined;
+  const keepRecentBytes = clampInt(src.keepRecentBytes ?? legacyBytes, DEFAULT_CONFIG.keepRecentBytes, 0, 4_000_000);
   const hardCeilingTokens = Math.max(
     softCeilingTokens + 12_000,
     clampInt(src.hardCeilingTokens, DEFAULT_CONFIG.hardCeilingTokens, 28_000, 980_000),
   );
-  const batonThinkingLevel: BatonThinkingLevel =
-    src.batonThinkingLevel === "minimal" || src.batonThinkingLevel === "low" ? src.batonThinkingLevel : "off";
-  const batonModel =
-    typeof src.batonModel === "string" && src.batonModel.trim().length > 0
-      ? src.batonModel.trim()
-      : DEFAULT_CONFIG.batonModel;
   const lastTarget =
     src.lastTarget &&
     typeof src.lastTarget.provider === "string" &&
@@ -129,15 +110,16 @@ export function normalizeConfig(raw: Partial<NarrowConfig> | undefined): NarrowC
       : undefined;
 
   return {
-    version: 1,
+    version: 2,
     enabled: typeof src.enabled === "boolean" ? src.enabled : DEFAULT_CONFIG.enabled,
     softCeilingTokens,
-    keepRecentTokens,
+    keepRecentBytes,
     hardCeilingTokens,
     keepTail: typeof src.keepTail === "boolean" ? src.keepTail : DEFAULT_CONFIG.keepTail,
-    batonModel,
-    batonThinkingLevel,
-    batonMaxTokens: clampInt(src.batonMaxTokens, DEFAULT_CONFIG.batonMaxTokens, 256, 8_192),
+    synthesisMaxTokens: clampInt(
+      src.synthesisMaxTokens ?? (src.batonMaxTokens === 1_200 ? undefined : src.batonMaxTokens),
+      DEFAULT_CONFIG.synthesisMaxTokens, 256, 65_536,
+    ),
     spillEnabled: typeof src.spillEnabled === "boolean" ? src.spillEnabled : DEFAULT_CONFIG.spillEnabled,
     spillThresholdBytes: clampInt(src.spillThresholdBytes, DEFAULT_CONFIG.spillThresholdBytes, 1_024, 524_288),
     readSpillThresholdBytes: clampInt(
@@ -162,7 +144,7 @@ export function normalizeConfig(raw: Partial<NarrowConfig> | undefined): NarrowC
 export function loadConfig(path: string = defaultConfigPath()): NarrowConfig {
   try {
     if (!existsSync(path)) return { ...DEFAULT_CONFIG };
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<NarrowConfig>;
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as ConfigInput;
     return normalizeConfig(parsed);
   } catch {
     return { ...DEFAULT_CONFIG };
@@ -232,22 +214,10 @@ export function formatBytes(bytes: number): string {
 export function effectiveWindowBounds(
   config: NarrowConfig,
   physicalContextWindow: number | undefined,
-): { softCeilingTokens: number; hardCeilingTokens: number; keepRecentTokens: number } {
-  if (!physicalContextWindow || physicalContextWindow <= 0) {
-    return {
-      softCeilingTokens: config.softCeilingTokens,
-      hardCeilingTokens: config.hardCeilingTokens,
-      keepRecentTokens: config.keepRecentTokens,
-    };
-  }
-  const safeHard = Math.min(config.hardCeilingTokens, Math.max(24_000, Math.floor(physicalContextWindow * 0.82)));
-  const safeSoft = Math.min(
-    config.softCeilingTokens,
-    Math.max(16_000, Math.min(safeHard - 8_000, Math.floor(physicalContextWindow * 0.7))));
-  const safeTail = Math.min(config.keepRecentTokens, Math.max(4_000, Math.floor(safeSoft * 0.45)));
+): { softCeilingTokens: number; hardCeilingTokens: number } {
+  const limit = physicalContextWindow && physicalContextWindow > 0 ? physicalContextWindow : Infinity;
   return {
-    softCeilingTokens: safeSoft,
-    hardCeilingTokens: safeHard,
-    keepRecentTokens: safeTail,
+    softCeilingTokens: Math.min(config.softCeilingTokens, Math.floor(limit * 0.70)),
+    hardCeilingTokens: Math.min(config.hardCeilingTokens, Math.floor(limit * 0.82)),
   };
 }

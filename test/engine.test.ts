@@ -1,12 +1,13 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it } from "vitest";
 import {
 	buildMechanicalPreview,
-	buildProseTranscript,
 	closeDealer,
 	createEmptyLedger,
+	emergencySummary,
 	EphemeralSliceStage,
 	effectiveWindowBounds,
 	extractSymbolOutline,
@@ -14,11 +15,11 @@ import {
 	NarrowArtifactStore,
 	normalizeConfig,
 	parseTokenCount,
-	type RawTurn,
+	type WindowEntry,
 	recordToolResult,
-	renderBatonSummary,
+	withReferences,
 	renderLedgerBlock,
-	resolveBatonModel,
+	saveConfig,
 	selectCut,
 	spillThresholdForTool,
 } from "../src/engine/index.ts";
@@ -41,9 +42,22 @@ describe("config", () => {
 	it("ships the requested defaults", () => {
 		const c = loadConfig(join(tmp(), "none.json"));
 		expect(c.softCeilingTokens).toBe(136_000);
-		expect(c.keepRecentTokens).toBe(30_000);
+		expect(c.keepRecentBytes).toBe(120_000);
 		expect(c.keepTail).toBe(true);
-		expect(c.batonModel).toBe("meta/muse-ember-1.0");
+		expect(c.synthesisMaxTokens).toBe(8192);
+	});
+	it("converts v1 tail tokens once without reusing the helper model or losing thresholds", () => {
+		const path = join(tmp(), "narrow.json");
+		writeFileSync(path, JSON.stringify({
+			version: 1, enabled: false, softCeilingTokens: 160000, hardCeilingTokens: 200000,
+			keepRecentTokens: 65000, batonModel: "another/provider", batonThinkingLevel: "low", batonMaxTokens: 1200,
+		}));
+		const c = loadConfig(path);
+		expect(c).toMatchObject({ version: 2, enabled: false, softCeilingTokens: 160000,
+			hardCeilingTokens: 200000, keepRecentBytes: 260000, synthesisMaxTokens: 8192 });
+		expect(c).not.toHaveProperty("batonModel");
+		saveConfig(path, c);
+		expect(loadConfig(path)).toEqual(c);
 	});
 	it("keeps hard above soft and parses shorthand", () => {
 		const c = normalizeConfig({ softCeilingTokens: 100_000, hardCeilingTokens: 90_000 });
@@ -153,44 +167,50 @@ describe("ephemeral stage", () => {
 });
 
 describe("ledger and cut", () => {
-	const turn = (id: string, role: RawTurn["role"], tokens: number): RawTurn => ({
-		id,
-		role,
-		text: `${role} ${id}`,
-		estimatedTokens: tokens,
-		safeCutPoint: role === "user",
+	it("counts multibyte payloads, keeps a complete exchange or none, and protects the active exchange", () => {
+		const entries: WindowEntry[] = [
+			{ id: "a", messages: [{ role: "user", content: "older", timestamp: 1 }] },
+			{ id: "b", messages: [{ role: "user", content: "é", timestamp: 2 }] },
+			{ id: "c", messages: [fauxAssistantMessage([
+				{ type: "thinking", thinking: "hidden", thinkingSignature: "large".repeat(1000) },
+				{ type: "text", text: "🚲", textSignature: "hidden" },
+			])] },
+		];
+		expect(selectCut(entries, 6, false)).toBe(1);
+		expect(selectCut(entries, 5, false)).toBe(3);
+		expect(selectCut(entries, 0, true)).toBe(1);
+		expect(selectCut(entries, 11, false)).toBe(0);
 	});
-	const turns = [
-		turn("1", "user", 10),
-		turn("2", "assistant", 10),
-		turn("3", "user", 10),
-		turn("4", "assistant", 10),
-		turn("5", "user", 10),
-		turn("6", "assistant", 10),
-	];
-
-	it("omits head when the tail is off", () => {
-		const c = selectCut(turns, false, 20);
-		expect(c.firstKeptId).toBeNull();
-		expect(c.aged.length).toBe(6);
+	it("charges arguments and previews, not hidden tool details or signatures", () => {
+		const call = { ...fauxToolCall("ls", { path: "é" }, { id: "x" }), thoughtSignature: "z".repeat(999) };
+		const entries: WindowEntry[] = [
+			{ id: "u", messages: [{ role: "user", content: "?", timestamp: 1 }] },
+			{ id: "a", messages: [fauxAssistantMessage(call)] },
+			{ id: "r", messages: [{ role: "toolResult", toolName: "ls", toolCallId: "x", isError: false,
+				content: [{ type: "text", text: "ref:test" }], details: { bulk: "z".repeat(999) }, timestamp: 2 }] },
+		];
+		const bytes = Buffer.byteLength('?xls{"path":"é"}xlsref:test');
+		expect(selectCut(entries, bytes, false)).toBe(0);
+		expect(selectCut(entries, bytes - 1, false)).toBe(3);
 	});
-	it("cuts on a user message and keeps about the requested tail", () => {
-		const c = selectCut(turns, true, 20);
-		expect(c.firstKeptId).toBe("5");
-		expect(c.aged.map((t) => t.id)).toEqual(["1", "2", "3", "4"]);
+	it("does not cut between an outstanding call and its result when a steer intervenes", () => {
+		const entries: WindowEntry[] = [
+			{ id: "u", messages: [{ role: "user", content: "start", timestamp: 1 }] },
+			{ id: "a", messages: [fauxAssistantMessage(fauxToolCall("ls", {}, { id: "abc" }))] },
+			{ id: "steer", messages: [{ role: "user", content: "go on", timestamp: 2 }] },
+			{ id: "r", messages: [{ role: "toolResult", toolName: "ls", toolCallId: "abc",
+				isError: false, content: [{ type: "text", text: "done" }], timestamp: 3 }] },
+		];
+		expect(selectCut(entries, 15, false)).toBe(4);
+		expect(selectCut(entries, 0, true)).toBe(0);
 	});
-	it("never cuts when nothing has aged out", () => {
-		expect(selectCut(turns, true, 1_000).firstKeptId).toBeNull();
-	});
-	it("feeds the helper prose only", () => {
-		const prose = buildProseTranscript([
-			{ ...turn("1", "user", 1), text: "use ~/pi" },
-			{ ...turn("2", "toolResult", 1), text: "SECRET TOOL OUTPUT" },
-			{ ...turn("3", "assistant", 1), text: "ok", toolCalls: [{ name: "read", label: "a.ts" }] },
-		]);
-		expect(prose).toContain("USER: use ~/pi");
-		expect(prose).toContain("read(a.ts)");
-		expect(prose).not.toContain("SECRET");
+	it("carries one document across repeated emergencies, not a stack of fallback ledgers", () => {
+		const ledger = createEmptyLedger();
+		const previous = emergencySummary(ledger, "Original handoff", ["old"]);
+		const next = emergencySummary(ledger, previous, ["new"]);
+		expect(next).toContain("Original handoff");
+		expect(next).toContain("new");
+		expect(next.match(/burst-fallback/g)).toHaveLength(1);
 	});
 	it("tracks files, errors and dealer slots mechanically", () => {
 		let l = createEmptyLedger();
@@ -204,27 +224,7 @@ describe("ledger and cut", () => {
 		expect(block).toContain("d1: 1/2 accepted");
 		expect(block).toContain("exit 1: nope");
 		expect(renderLedgerBlock(closeDealer(l, "d1"))).not.toContain("d1:");
-		expect(renderBatonSummary({ ledger: l, proseDigest: "- prefers ~/pi", epoch: 1, tokensBefore: 136_000, keptTokens: 30_000 })).toContain(
-			"Conversational Prose Digest",
-		);
-	});
-});
-
-describe("baton model resolution", () => {
-	const m = (provider: string, id: string, extra: object = {}) => ({ provider, id, api: "x", reasoning: false, ...extra }) as never;
-	const all = [m("meta", "muse-ember-1.0"), m("meta", "muse-wonder-1.0"), m("anthropic", "claude-haiku-5-5"), m("anthropic", "claude-opus-5-5")];
-	const lookup = { find: (p: string, id: string) => all.find((x: any) => x.provider === p && x.id === id), getAvailable: () => all };
-
-	it("uses the configured default when available", () => {
-		expect(resolveBatonModel("meta/muse-ember-1.0", "off", all[3], lookup)?.model.id).toBe("muse-ember-1.0");
-	});
-	it("falls back to the fastest same-provider model", () => {
-		const r = resolveBatonModel("meta/not-there", "off", all[3], lookup);
-		expect(r?.model.id).toBe("claude-haiku-5-5");
-		expect(r?.source).toBe("same-provider-fast");
-	});
-	it("honors same and self", () => {
-		expect(resolveBatonModel("same", "off", all[3], lookup)?.model.id).toBe("claude-opus-5-5");
-		expect(resolveBatonModel("self", "off", all[3], lookup)?.model.id).toBe("claude-opus-5-5");
+		expect(withReferences("continue", l)).toBe("continue\n\nOpen dealers: d1 1/2");
+		expect(withReferences("continue", closeDealer(l, "d1"))).toBe("continue");
 	});
 });

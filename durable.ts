@@ -9,9 +9,7 @@
  *
  * - `ToolTask.afterTool` spills big outputs before the result commits (history only ever holds the preview + ref).
  * - `GenerationTask.beforeRequest` hands the staged read text to the virtual route as `ephemeralTail` (never persisted).
- * - `GenerationTask.beforeAgentStart` runs once per run: it starts the background prose digest at the soft ceiling and,
- *   once it is ready, commits ONE atomic `reset` of `[anchorUser0, handoff]` + kept tail. `BatonStateDoc` holds the
- *   anchor (so Anthropic's first-user billing hash never changes), the epoch and the mechanical ledger.
+ * - `GenerationTask.beforeAgentStart` starts synthesis or adopts a ready document by an anchored reset.
  * - `GenerationTask.afterResponse` records the provider-reported prompt size: the ground truth for the swap projection.
  *
  * The decision points are run starts, not mid-run turn ends; durable's own CompactionTask stays enabled as the
@@ -25,7 +23,9 @@ import { estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
 import {
 	AgentDoc,
 	type BeforeAgentStartResult,
+	type ContextEdit,
 	type ContextView,
+	type ConversationStreamOptions,
 	defineExtension,
 	defineTask,
 	defineTool,
@@ -36,6 +36,7 @@ import {
 	type ModelRef,
 	type NextTaskState,
 	ToolTask,
+	ProviderDoc,
 } from "@earendil-works/pi-durable";
 import { attachVirtualRequestScope, type VirtualModelDefinition } from "@earendil-works/pi-virtual-models";
 import { BatonStateDoc } from "@earendil-works/pi-virtual-models/durable";
@@ -43,30 +44,20 @@ import { int, obj, opt, str } from "@earendil-works/pi-schema";
 import { markFirstUserCacheBreakpoint } from "./src/anthropic-cache.ts";
 import {
 	blockText,
-	buildProseTranscript,
-	chooseKeepFrom,
 	closeDealer,
+	type ConfigInput,
 	createEmptyLedger,
 	defaultArtifactsDbPath,
 	EphemeralSliceStage,
 	effectiveWindowBounds,
-	estimateTextTokens,
-	fallbackProse,
 	loadConfig,
 	type MechanicalLedger,
 	NarrowArtifactStore,
-	type NarrowConfig,
 	normalizeConfig,
-	type RawTurn,
-	projectSwapTokens,
 	recordToolResult,
-	renderBatonSummary,
-	resolveBatonModel,
-	runBatonSynthesis,
-	selectCut,
 	spillToolOutput,
 	type SwapProbe,
-	turnFromMessages,
+	SynthesisWindow,
 } from "./src/engine/index.ts";
 
 export const NARROW_PROVIDER = "narrow";
@@ -76,7 +67,7 @@ export interface NarrowDurableOptions {
 	/** The physical model the virtual model wraps and swaps in place. */
 	target: Model<Api>;
 	/** Overrides on top of DEFAULT_CONFIG (or of `configPath` when given). */
-	config?: Partial<NarrowConfig>;
+	config?: ConfigInput;
 	/** Read ~/.pi/agent/narrow.json-style config from here before applying `config`. */
 	configPath?: string;
 	/** Artifact database; default ~/.pi/agent/narrow/artifacts.sqlite. Pass ":memory:" for tests. */
@@ -89,15 +80,14 @@ interface ConvState {
 	hydrated: boolean;
 	ledger: MechanicalLedger;
 	stage: EphemeralSliceStage;
-	staged?: { firstKeptId: string | null; proseDigest: string; preparedThroughId?: string };
+	synthesis: SynthesisWindow;
+	streamOptions?: ConversationStreamOptions;
 	pendingUsage?: BeforeAgentStartResult["sidecarUsage"];
-	job?: AbortController;
 	/** Last provider-reported prompt size of a response from this conversation. */
 	lastUsageTokens?: number;
 	/** After a swap the kept tail still carries OLD usage figures; wait for a fresh response before deciding. */
 	awaitingFirstResponse: boolean;
 	probe?: SwapProbe;
-	note: string;
 }
 
 export interface NarrowInspection {
@@ -128,21 +118,38 @@ function lastReportedTokens(messages: readonly Message[]): number | undefined {
 	return undefined;
 }
 
-/** One turn per entry of the active context, never the head marker. */
-function viewTurns(view: ContextView): RawTurn[] {
-	const turns: RawTurn[] = [];
-	view.entries.forEach((entry, i) => {
-		if (view.head !== undefined && i === 0) return;
-		const msgs = view.contributions[i] ?? [];
-		if (msgs.length === 0) return;
-		turns.push(turnFromMessages(String(entry.id), msgs, (m) => estimateMessageTokens(m as Message)));
-	});
-	return turns;
+/** Durable resets (unlike Pi's session projection) replay retained blocks as-is.
+ * Edit the reset's projection only, leaving signed history on the old branch. */
+function replayEdits(view: ContextView, firstKeptId: string | null): ContextEdit[] {
+	const start = view.entries.findIndex(e => String(e.id) === firstKeptId);
+	const edits: ContextEdit[] = [];
+	if (start < 0) return edits;
+	for (let i = start; i < view.entries.length; i++) {
+		const original = view.contributions[i]!;
+		if (!original.some(m => m.role === "assistant" && m.content.some(b => b.type === "thinking"))) continue;
+		const messages: Message[] = [];
+		for (const m of original) {
+			if (m.role !== "assistant") messages.push(m);
+			else {
+				const content = m.content.filter(block => block.type !== "thinking");
+				if (content.length) messages.push({ ...m, content });
+			}
+		}
+		const target = view.entries[i]!.id;
+		edits.push(messages.length ? { target, action: "replace", messages } : { target, action: "omit" });
+	}
+	return edits;
+}
+
+function usesAnchorBreakpoint(model: Model<Api>): boolean {
+	return model.provider === "anthropic" && model.api === "anthropic-messages"
+		&& URL.parse(model.baseUrl)?.origin === "https://api.anthropic.com";
 }
 
 export function narrowDurable(options: NarrowDurableOptions) {
 	const { target } = options;
-	const config: NarrowConfig = normalizeConfig({
+	if (target.api === "pi-virtual") throw new Error("pi-narrow: use a physical target");
+	const config = normalizeConfig({
 		...(options.configPath ? loadConfig(options.configPath) : {}),
 		...options.config,
 	});
@@ -159,7 +166,7 @@ export function narrowDurable(options: NarrowDurableOptions) {
 				ledger: createEmptyLedger(),
 				stage: new EphemeralSliceStage({ maxTotalBytes: config.maxStageBytes, ttlTurns: config.sliceTtlTurns }),
 				awaitingFirstResponse: false,
-				note: "idle",
+				synthesis: new SynthesisWindow(),
 			};
 			states.set(id, s);
 		}
@@ -241,13 +248,11 @@ export function narrowDurable(options: NarrowDurableOptions) {
 		// A switch releases work prepared against the previous selection, including pending exact read text.
 		const c = states.get(id);
 		if (c) {
-			c.job?.abort();
-			c.job = undefined;
-			c.staged = undefined;
+			c.synthesis.cancel("inactive");
 			c.stage.clear();
 			c.lastUsageTokens = undefined;
+			c.streamOptions = undefined;
 			c.awaitingFirstResponse = false;
-			c.note = "inactive";
 		}
 		return undefined;
 	};
@@ -255,105 +260,6 @@ export function narrowDurable(options: NarrowDurableOptions) {
 	// Tool and response hooks see the physical output. AgentDoc carries the selected virtual model across restarts.
 	const currentState = async (api: HookApi, ctx: Context) =>
 		selectedState(api, ctx, config.enabled ? (await api.snapshot(AgentDoc, api.conversationId, ctx))?.model : undefined);
-
-	/** Background prose digest. Fire-and-forget: the run is never held for it. */
-	const startBaton = (c: ConvState, api: HookApi, turns: RawTurn[], tokens: number, cut: ReturnType<typeof selectCut>) => {
-		const abort = new AbortController();
-		c.job = abort;
-		c.note = "preparing";
-		const models = api.models;
-		const preparedThroughId = turns.at(-1)?.id;
-		const prose = buildProseTranscript(cut.aged);
-		void (async () => {
-			let available: readonly Model<Api>[] = [];
-			try {
-				available = await models.getAvailable();
-			} catch {
-				// resolveBatonModel falls back to the target
-			}
-			const resolution = resolveBatonModel(config.batonModel, config.batonThinkingLevel, target, {
-				find: (p, id) => models.getModel(p, id),
-				getAvailable: () => available,
-			});
-			if (!resolution) throw new Error("no helper model available");
-			c.note = `preparing via ${resolution.model.id}`;
-			const res = await runBatonSynthesis({
-				model: resolution.model,
-				thinkingLevel: resolution.thinkingLevel,
-				maxTokens: config.batonMaxTokens,
-				previousDigest: c.ledger.lastProseDigest,
-				prose,
-				signal: abort.signal,
-				complete: (model, context, opts) => {
-					const now = Date.now();
-					return models.completeSimple(
-						model,
-						{
-							messages: [
-								{ role: "system", content: context.systemPrompt, timestamp: now },
-								...context.messages.map((m) => ({ role: "user" as const, content: m.content, timestamp: m.timestamp })),
-							],
-						},
-						opts,
-					);
-				},
-			});
-			if (abort.signal.aborted) return;
-			c.staged = {
-				firstKeptId: cut.firstKeptId,
-				proseDigest: res.proseDigest,
-				...(preparedThroughId ? { preparedThroughId } : {}),
-			};
-			c.pendingUsage = [{ kind: "baton", provider: res.model.provider, modelId: res.model.id, usage: res.usage }];
-			c.note = `ready (${res.durationMs}ms, ${res.model.id}, prepared at ${tokens})`;
-		})()
-			.catch((err) => {
-				if (!abort.signal.aborted) c.note = `helper failed: ${err instanceof Error ? err.message : String(err)}`;
-			})
-			.finally(() => {
-				if (c.job === abort) c.job = undefined;
-			});
-	};
-
-	/** Predicted prompt size of the first request after keeping from `keepFrom`: same model, one tokenizer. */
-	const projectPostSwap = (view: ContextView, tokens: number, keepFrom: string | null, summaryTokens: number, anchor: Message) => {
-		const lastUserIdx = view.entries.findLastIndex((e, i) => !(view.head !== undefined && i === 0) && (view.contributions[i] ?? []).some((m) => m.role === "user"));
-		const keptAt = keepFrom === null ? lastUserIdx : view.entries.findIndex((e) => String(e.id) === keepFrom);
-		const boundary = keptAt < 0 ? view.entries.length : keptAt;
-		const lastAssistantIdx = view.entries.findLastIndex((_e, i) => (view.contributions[i] ?? []).some((m) => m.role === "assistant"));
-		const split = lastAssistantIdx < 0 ? view.entries.length : lastAssistantIdx;
-		let estimatedPrompt = 0;
-		let estimatedDropped = 0;
-		let estimatedTrailing = 0;
-		let allTrailing = 0;
-		view.contributions.forEach((msgs, i) => {
-			for (const m of msgs) {
-				const t = estimateMessageTokens(m);
-				const dropped = i < boundary && m.role !== "system";
-				if (i < split) {
-					estimatedPrompt += t;
-					if (dropped) estimatedDropped += t;
-				} else {
-					allTrailing += t;
-					if (!dropped) estimatedTrailing += t;
-				}
-			}
-		});
-		// anchorUser0 is re-emitted at the head of the reset, so it is dropped from the history but still in context.
-		const estimated = projectSwapTokens({
-			reportedTokens: tokens,
-			estimatedPrompt,
-			estimatedDropped,
-			estimatedTrailing,
-			summaryTokens,
-			estimatedAdded: estimateMessageTokens(anchor),
-		});
-		// Compare the same incoming request with and without the cut, including any user input since the usage report.
-		const unswapped = projectSwapTokens({
-			reportedTokens: tokens, estimatedPrompt, estimatedDropped: 0, estimatedTrailing: allTrailing, summaryTokens: 0,
-		});
-		return { estimated, reclaimed: unswapped - estimated };
-	};
 
 	const extension = defineExtension({
 		name: "pi-narrow",
@@ -395,16 +301,16 @@ export function narrowDurable(options: NarrowDurableOptions) {
 				},
 			}),
 			hook(GenerationTask, {
-				beforeRequest: async ({ messages }, api, ctx) => {
+				beforeRequest: async ({ messages, streamOptions }, api, ctx) => {
 					const c = await currentState(api, ctx);
 					if (!c) return undefined;
+					c.streamOptions = streamOptions;
 					const tail = config.stageReadSlices ? c.stage.render() : undefined;
 					return tail ? attachVirtualRequestScope({ messages }, { state: { narrowTail: tail } }) : undefined;
 				},
 
 				beforeProviderRequest: async ({ model, payload }, api, ctx) => {
-					if (!config.enabled || model.provider !== "anthropic" || model.api !== "anthropic-messages"
-						|| URL.parse(model.baseUrl)?.origin !== "https://api.anthropic.com") return undefined;
+					if (!config.enabled || !usesAnchorBreakpoint(model)) return undefined;
 					if (!(await currentState(api, ctx))) return undefined;
 					const marked = markFirstUserCacheBreakpoint(payload);
 					return marked === payload ? undefined : { payload: marked };
@@ -430,88 +336,56 @@ export function narrowDurable(options: NarrowDurableOptions) {
 					const c = await selectedState(api, ctx, event.agent.model);
 					const view = event.view;
 					const tokens = c && !c.awaitingFirstResponse ? c.lastUsageTokens ?? lastReportedTokens(view.messages) : undefined;
-					const { softCeilingTokens, hardCeilingTokens, keepRecentTokens } = bounds();
-					// A cancelled read can be retried with the same prepared cut and helper usage.
-					const baton = tokens && tokens >= softCeilingTokens ? await api.snapshot(BatonStateDoc, api.conversationId, ctx) : undefined;
-					// A completed helper is billable even if a model switch or an external context reset retires its cut.
+					const eligible = c && !c.awaitingFirstResponse && tokens && (tokens >= bounds().softCeilingTokens || c.synthesis.busy);
+					const [baton, provider] = eligible ? await Promise.all([
+						api.snapshot(BatonStateDoc, api.conversationId, ctx),
+						api.snapshot(ProviderDoc, api.conversationId, ctx),
+					]) : [];
+					// A completed fork is billable even when the selection or branch changes.
 					const prior = states.get(String(api.conversationId));
 					const receipt = prior?.pendingUsage ? { sidecarUsage: prior.pendingUsage } : undefined;
 					if (prior) prior.pendingUsage = undefined;
-					if (!c || c.awaitingFirstResponse) return receipt;
-					const staged = c.staged;
-					c.staged = undefined;
-					if (!tokens || tokens < softCeilingTokens) return receipt;
+					if (!eligible || !tokens || !c) return receipt;
+					const anchor = (baton?.anchorUser0 as unknown as UserMessage | undefined) ?? view.messages.find(m => m.role === "user");
+					if (!anchor) {
+						c.synthesis.cancel();
+						return receipt;
+					}
+					const entries = view.entries.map((entry, i) => ({
+						id: String(entry.id), head: entry.id === view.head?.id, messages: view.contributions[i]!,
+					})).filter(e => e.head || e.messages.length > 0);
+					const swap = c.synthesis.boundary({
+						config, model: target, entries, messages: view.messages, tokens, active: true, ledger: c.ledger,
+						previous: view.head ? blockText(view.contributions[0]?.at(-1)?.content) : undefined,
+						thinkingLevel: event.agent.thinkingLevel,
+						options: {
+							...c.streamOptions, sessionId: provider?.sessionId,
+							...(usesAnchorBreakpoint(target) ? { onPayload: markFirstUserCacheBreakpoint } : {}),
+						},
+						ephemeral: config.stageReadSlices ? c.stage.render() : undefined,
+						estimate: estimateMessageTokens,
+						replacementTokens: summary => estimateMessageTokens(anchor) +
+							estimateMessageTokens({ role: "user", content: summary, timestamp: api.now() }),
+						complete: (model, context, opts) => api.models.completeSimple(model, context, opts),
+						recordUsage: usage => {
+							c.pendingUsage = [{ kind: "baton", provider: target.provider, modelId: target.id, usage }];
+						},
+					});
+					if (!swap) return receipt;
 
-					const anchor = (baton?.anchorUser0 as unknown as UserMessage | undefined) ?? view.messages.find((m) => m.role === "user");
-					if (!anchor) return receipt;
-					const turns = viewTurns(view);
 					const epoch = c.ledger.epoch + 1;
-
-					const keptTokensFrom = (keepFrom: string | null) => {
-						if (keepFrom === null) return 0;
-						const at = turns.findIndex((t) => t.id === keepFrom);
-						return at < 0 ? 0 : turns.slice(at).reduce((n, t) => n + t.estimatedTokens, 0);
+					const head = view.entries.find(e => String(e.id) === swap.firstKeptId)?.id;
+					const handoff: UserMessage = { role: "user", content: swap.summary, timestamp: api.now() };
+					c.ledger = { ...c.ledger, epoch };
+					c.probe = { epoch, estimated: swap.estimated };
+					c.awaitingFirstResponse = true;
+					c.lastUsageTokens = undefined;
+					return {
+						reset: { head, model: [anchor, handoff], data: { narrow: true, epoch } },
+						edits: replayEdits(view, swap.firstKeptId),
+						tasks: [hookTask(BatonWriteTask, { epoch, anchor: toJson(anchor), summary: swap.summary, ledger: toJson(c.ledger) })],
+						...receipt,
 					};
-
-					const summaryFor = (keepFrom: string | null, proseDigest: string, fallback: boolean) =>
-						renderBatonSummary({ ledger: c.ledger, proseDigest, epoch, tokensBefore: tokens, keptTokens: keptTokensFrom(keepFrom), fallback });
-
-					const usefulCut = (keepFrom: string | null, summaryTokens: number) => {
-						const projection = projectPostSwap(view, tokens, keepFrom, summaryTokens, anchor);
-						// If the retained prefix already fills the window, batch cuts by the configured window margins.
-						const minReclaim = Math.min(keepRecentTokens, hardCeilingTokens - softCeilingTokens);
-						if (projection.reclaimed > 0 && (projection.estimated < softCeilingTokens || projection.reclaimed >= minReclaim)) return projection;
-						c.note = `holding window (${Math.max(0, projection.reclaimed)} estimated tokens reclaimable)`;
-						return undefined;
-					};
-
-					const swap = (keepFrom: string | null, proseDigest: string, fallback: boolean): BeforeAgentStartResult | undefined => {
-						const summary = summaryFor(keepFrom, proseDigest, fallback);
-						const projection = usefulCut(keepFrom, estimateTextTokens(summary));
-						if (!projection) return undefined;
-						const keepEntry = keepFrom === null ? undefined : view.entries.find((e) => String(e.id) === keepFrom);
-						const handoff: UserMessage = { role: "user", content: summary, timestamp: api.now() };
-						c.job?.abort();
-						c.job = undefined;
-						c.ledger = { ...c.ledger, epoch, lastProseDigest: proseDigest };
-						c.probe = { epoch, estimated: projection.estimated };
-						c.awaitingFirstResponse = true;
-						c.lastUsageTokens = undefined;
-						c.note = fallback ? `burst fallback epoch ${epoch}` : `swapped epoch ${epoch}`;
-						return {
-							reset: {
-								// Without a head, durable keeps the run's opening input.
-								...(keepEntry ? { head: keepEntry.id } : {}),
-								model: [anchor, handoff],
-								data: { narrow: true, epoch },
-							},
-							tasks: [hookTask(BatonWriteTask, { epoch, anchor: toJson(anchor), summary, ledger: toJson(c.ledger) })],
-							...receipt,
-						};
-					};
-
-					if (staged && (staged.firstKeptId === null || turns.some((t) => t.id === staged.firstKeptId))) {
-						const keepFrom = chooseKeepFrom({
-							stagedFirstKeptId: staged.firstKeptId,
-							preparedThroughId: staged.preparedThroughId,
-							turns,
-							midRun: false,
-						});
-						const result = swap(keepFrom, staged.proseDigest, false);
-						if (result) return result;
-					}
-
-					const cut = selectCut(turns, config.keepTail, keepRecentTokens);
-					if (tokens >= hardCeilingTokens) {
-						const users = turns.filter((t) => t.role === "user").map((t) => t.text);
-						const result = swap(cut.firstKeptId, fallbackProse(c.ledger, users), true);
-						if (result) return result;
-					} else if (!c.job && cut.aged.length > 0) {
-						// Reserve the helper's maximum output and the mechanical handoff before spending a call.
-						const summaryBudget = estimateTextTokens(summaryFor(cut.firstKeptId, "", false)) + config.batonMaxTokens;
-						if (usefulCut(cut.firstKeptId, summaryBudget)) startBaton(c, api, turns, tokens, cut);
-					}
-					return receipt;
 				},
 			}),
 		],
@@ -527,12 +401,12 @@ export function narrowDurable(options: NarrowDurableOptions) {
 			const c = conv(String(conversationId));
 			c.ledger = closeDealer(c.ledger, dealerId);
 		},
-		/** Window state of one conversation: epoch, helper status, last swap prediction vs actual, ledger. */
+		/** Window state of one conversation: epoch, synthesis status, last swap prediction vs actual, ledger. */
 		inspect(conversationId: unknown): NarrowInspection {
 			const c = conv(String(conversationId));
 			return {
 				epoch: c.ledger.epoch,
-				note: c.note,
+				note: c.synthesis.note,
 				lastUsageTokens: c.lastUsageTokens,
 				probe: c.probe,
 				ledger: c.ledger,
@@ -540,7 +414,7 @@ export function narrowDurable(options: NarrowDurableOptions) {
 			};
 		},
 		close() {
-			for (const c of states.values()) c.job?.abort();
+			for (const c of states.values()) c.synthesis.cancel();
 			store?.close();
 			store = undefined;
 		},

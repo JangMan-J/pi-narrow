@@ -21,11 +21,11 @@ import {
 	SessionManager,
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import piNarrow from "../index.ts";
-import { buildBatonPrompts, runBatonSynthesis, type CompleteFn } from "../src/engine/index.ts";
+import { createEmptyLedger, DEFAULT_CONFIG, SynthesisWindow, type CompleteFn } from "../src/engine/index.ts";
 
-it("keeps the provider request prefix across /narrow on and off, including a spilled read", async ({ onTestFinished }) => {
+async function fixture(settingsPatch: object = {}) {
 	const dir = mkdtempSync(join(tmpdir(), "pi-narrow-prefix-"));
 	vi.stubEnv("HOME", dir);
 	vi.stubEnv("PI_CODING_AGENT_DIR", dir);
@@ -34,7 +34,7 @@ it("keeps the provider request prefix across /narrow on and off, including a spi
 		vi.unstubAllEnvs();
 		rmSync(dir, { recursive: true, force: true });
 	});
-	writeFileSync(join(dir, "narrow.json"), JSON.stringify({ sliceTtlTurns: 1 }));
+	writeFileSync(join(dir, "narrow.json"), JSON.stringify({ sliceTtlTurns: 1, ...settingsPatch }));
 	const marker = "middle of the source fixture";
 	const lines = Array.from({ length: 500 }, (_, i) => `line ${i}: this line is deliberately long enough to spill`);
 	lines[239] = marker;
@@ -67,6 +67,11 @@ it("keeps the provider request prefix across /narrow on and off, including a spi
 		session.dispose();
 	});
 
+	return { session, faux, marker };
+}
+
+it("keeps the provider request prefix across /narrow on and off, including a spilled read", async () => {
+	const { session, faux, marker } = await fixture();
 	const requests: { model: string; provider: string; sessionId?: string; messages: Message[] }[] = [];
 	const replies = [
 		fauxAssistantMessage("ready"),
@@ -110,7 +115,62 @@ it("keeps the provider request prefix across /narrow on and off, including a spi
 	expect(disabled.messages[durableHistory.length]).toMatchObject({ role: "assistant" });
 });
 
-it("keeps native Anthropic caching on the conversation and off the standalone baton request", async () => {
+it("sends the same prefix on the fork, then recalls a spill from the compacted session", async () => {
+	const { session, faux, marker } = await fixture({
+		softCeilingTokens: 16000, hardCeilingTokens: 80000, keepRecentBytes: 1024,
+	});
+	const foreground: Message[][] = [];
+	const forks: Message[][] = [];
+	const release = Promise.withResolvers<void>();
+	let ref = "";
+	const respond: FauxResponseFactory = async ({ messages }, options) => {
+		if (options?.disableContinuation) {
+			forks.push(structuredClone(messages));
+			await release.promise;
+			return fauxAssistantMessage("A compact document.");
+		}
+		foreground.push(structuredClone(messages));
+		switch (foreground.length) {
+			case 1: return fauxAssistantMessage("ready");
+			case 2: return fauxAssistantMessage(fauxToolCall("read", { path: "fixture.txt" }), { stopReason: "toolUse" });
+			case 3: {
+				const preview = contentText(messages.find(m => m.role === "toolResult")!.content);
+				ref = preview.match(/ref:([a-f0-9]+)/)![1]!;
+				return fauxAssistantMessage("read complete");
+			}
+			case 5: return fauxAssistantMessage(fauxToolCall("recall", { ref, startLine: 240, endLine: 240 }), { stopReason: "toolUse" });
+			default: return fauxAssistantMessage("done");
+		}
+	};
+	faux.setResponses(Array(10).fill(respond));
+	const id = session.sessionId;
+	await session.prompt("/narrow on");
+	await session.prompt("Original intent " + "x".repeat(48_000));
+	await session.prompt("Read the file " + "y".repeat(30_000));
+	expect(forks).toHaveLength(1);
+	expect(forks[0]!.slice(0, -1)).toEqual(foreground[2]!.slice(0, -1));
+	expect(getCurrentTools(forks[0]!)).toEqual(getCurrentTools(foreground[1]!));
+	expect(JSON.stringify(forks[0])).not.toContain(marker);
+	release.resolve();
+	await new Promise<void>(resolve => setImmediate(resolve));
+	await session.prompt("Correction: use the staged data instead.");
+	await session.prompt("Recall the marker.");
+	expect(session.sessionId).toBe(id);
+	const adopted = JSON.stringify(foreground[4]);
+	expect(adopted).toContain("A compact document.");
+	expect(adopted).toContain("ref:" + ref);
+	expect(adopted).not.toContain("Original intent");
+	expect(adopted).not.toContain("narrow_working_slice");
+	expect(adopted.match(/Correction: use/g)).toHaveLength(1);
+	expect(contentText(foreground[5]!.at(-1)!.content)).toContain(marker);
+	expect(JSON.stringify(session.sessionManager.getBranch())).not.toContain("Write the handoff");
+	expect(session.sessionManager.getBranch().filter(e => e.type === "compaction")).toHaveLength(1);
+});
+
+it("keeps the native Anthropic system and cache settings on the isolated fork", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "narrow-anthropic-"));
+	vi.stubEnv("PI_CODING_AGENT_DIR", dir);
+	onTestFinished(() => { vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }); });
 	const model = getBuiltinModel("anthropic", "claude-sonnet-4-6");
 	const bodies: string[] = [];
 	const capture: typeof fetch = async (input, init) => {
@@ -123,22 +183,28 @@ it("keeps native Anthropic caching on the conversation and off the standalone ba
 	};
 	const transport = { apiKey: "local-fixture", env: {}, fetch: capture };
 	const send: CompleteFn = (target, context, options) => completeSimple(target, context, { ...options, ...transport });
-	const message = { role: "user" as const, content: "Continue the conversation", timestamp: 1 };
-	await completeSimple(model, { systemPrompt: "Ordinary instructions", messages: [message] }, transport);
-
-	const prose = "The user wants to keep the existing layout.";
-	await expect(runBatonSynthesis({ model, thinkingLevel: "off", maxTokens: 1200, prose, complete: send }))
-		.rejects.toThrow("Captured locally");
-
-	expect(bodies).toHaveLength(2);
-	const breakpoint = { type: "ephemeral" };
-	expect(JSON.parse(bodies[0])).toMatchObject({
-		system: [{ text: "Ordinary instructions", cache_control: breakpoint }],
-		messages: [{ content: [{ text: message.content, cache_control: breakpoint }] }],
+	const messages: Message[] = [
+		{ role: "system", content: "Ordinary instructions", timestamp: 1 },
+		{ role: "user", content: "Continue the conversation ".repeat(2800), timestamp: 2 },
+		fauxAssistantMessage("Last answer"),
+	];
+	await completeSimple(model, { messages }, transport);
+	const window = new SynthesisWindow();
+	const finished = Promise.withResolvers<void>();
+	window.boundary({
+		model, tokens: 18_200, active: false, config: { ...DEFAULT_CONFIG, softCeilingTokens: 16_000, keepTail: false },
+		ledger: createEmptyLedger(), messages, entries: messages.map((m, i) => ({ id: String(i), messages: [m] })),
+		estimate: m => contentText(m.content).length / 4, replacementTokens: () => 0,
+		complete: send, recordUsage: () => finished.resolve(),
 	});
-	const { systemPrompt, userPrompt } = buildBatonPrompts(undefined, prose);
-	const helper = JSON.parse(bodies[1]);
-	expect(helper.system).toEqual([{ type: "text", text: systemPrompt }]);
-	expect(contentText(helper.messages[0].content)).toBe(userPrompt);
-	expect(bodies[1]).not.toMatch(/"cache_control"\s*:/);
+	expect(window.busy, window.note).toBe(true);
+	await finished.promise;
+	expect(bodies).toHaveLength(2);
+	const [foreground, fork] = bodies.map(body => JSON.parse(body));
+	expect(fork.system).toEqual(foreground.system);
+	expect(fork.system[0].cache_control).toEqual({ type: "ephemeral" });
+	expect(contentText(fork.messages[0].content)).toBe(messages[1]!.content);
+	expect(fork.messages.at(-1).content.at(-1)).toMatchObject({
+		text: expect.stringContaining("Write the handoff"), cache_control: { type: "ephemeral" },
+	});
 });

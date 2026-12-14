@@ -24,11 +24,19 @@ import {
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { BatonStateDoc } from "@earendil-works/pi-virtual-models/durable";
 import { obj, str } from "@earendil-works/pi-schema";
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { narrowDurable } from "../../durable.ts";
 import { sha256Hex, swapErrorPct } from "../../src/engine/index.ts";
 
 const ctx = BACKGROUND_CONTEXT;
+beforeEach(() => {
+	const dir = mkdtempSync(join(tmpdir(), "narrow-prompt-"));
+	vi.stubEnv("PI_CODING_AGENT_DIR", dir);
+	return () => {
+		vi.unstubAllEnvs();
+		rmSync(dir, { recursive: true, force: true });
+	};
+});
 // The faux provider reports usage as ceil(prompt chars / 4); it ignores any usage a test scripts. So context
 // grows by real message size: ~6k tokens per FILLER message.
 const FILLER = "x".repeat(24_000);
@@ -39,7 +47,7 @@ const text = (m: Message | undefined): string => {
 	if (typeof m.content === "string") return m.content;
 	return (m.content as Array<{ type: string; text?: string }>).map((b) => (b.type === "text" ? (b.text ?? "") : "")).join("\n");
 };
-const isBaton = (c: TranscriptContext) => JSON.stringify(c.messages).includes("tight conversational baton digest");
+const isBaton = (c: TranscriptContext) => text(c.messages.at(-1)).startsWith("Write the handoff");
 
 async function setup(config: Record<string, unknown>, extraTools: unknown[] = []) {
 	const faux = fauxProvider({ provider: "p", models: [{ id: "m1", contextWindow: 1_000_000, maxTokens: 8_000 }] });
@@ -50,7 +58,7 @@ async function setup(config: Record<string, unknown>, extraTools: unknown[] = []
 	const narrow = narrowDurable({
 		target,
 		dbPath: ":memory:",
-		config: { softCeilingTokens: 16_000, hardCeilingTokens: 60_000, keepRecentTokens: 4_000, batonModel: "same", ...config },
+		config: { softCeilingTokens: 16_000, hardCeilingTokens: 60_000, keepRecentBytes: 32_000, ...config },
 	});
 	const routed = withVirtualModelRouting(models, { models: [narrow.virtualModel] });
 	const registry = createRegistry();
@@ -74,7 +82,7 @@ function scripted(s: Awaited<ReturnType<typeof setup>>, replies: Array<() => Ret
 	s.faux.setResponses(Array.from({ length: 60 }, () => respond));
 }
 
-const settle = () => new Promise((r) => setTimeout(r, 60));
+const settle = () => new Promise<void>(resolve => setImmediate(resolve));
 
 async function send(root: Awaited<ReturnType<Harness["root"]>>, content: string) {
 	await (await root.submit({ type: "input", content }, ctx)).wait(ctx);
@@ -84,7 +92,46 @@ async function send(root: Awaited<ReturnType<Harness["root"]>>, content: string)
 const history = async (root: Awaited<ReturnType<Harness["root"]>>) => (await root.entries({ order: "ascending" }, 200, undefined, ctx)).items;
 
 describe("pi-narrow on pi-durable", () => {
-	it("prepares a baton at the soft ceiling and swaps at a later run start with one atomic reset", async () => {
+	it("forks the durable foreground prefix and removes old reasoning only when the reset takes effect", async () => {
+		const s = await setup({ keepRecentBytes: 80_000 });
+		const requests: { messages: Message[]; sessionId?: string; fork?: boolean }[] = [];
+		const pending = Promise.withResolvers<ReturnType<typeof fauxAssistantMessage>>();
+		s.faux.setResponses(Array.from({ length: 12 }, () => (context, options) => {
+			requests.push({ messages: context.messages, sessionId: options?.sessionId, fork: options?.disableContinuation });
+			if (isBaton(context)) return pending.promise;
+			return fauxAssistantMessage([{ type: "thinking", thinking: "signed before reset" }, { type: "text", text: FILLER }]);
+		}));
+		const harness = await Harness.open(new MemoryStorage(), { models: s.routed, registry: s.registry }, ctx);
+		harness.resume();
+		try {
+			const root = await harness.root(ctx, { agent: { model: s.narrow.selection } });
+			await send(root, "anchor" + FILLER);
+			await send(root, "aged" + FILLER);
+			await send(root, "current" + FILLER);
+			const fork = requests.find(r => r.fork);
+			expect(fork).toBeDefined();
+			const foreground = requests.filter(r => !r.fork);
+			expect(foreground).toHaveLength(3);
+			expect(fork!.sessionId).toBe(foreground[2]!.sessionId);
+			expect(fork!.messages.slice(0, -1)).toEqual(foreground[2]!.messages);
+			expect(JSON.stringify(fork!.messages)).toContain("signed before reset");
+			pending.resolve(fauxAssistantMessage("Single handoff"));
+			await settle();
+			await send(root, "correction");
+			const after = requests.at(-1)!.messages;
+			expect(after.filter(m => m.role === "user").map(m => text(m).slice(0, 10))).toEqual([
+				"anchorxxxx", "Single han", "agedxxxxxx", "currentxxx", "correction",
+			]);
+			expect(JSON.stringify(after)).not.toContain("signed before reset");
+			expect(after.filter(m => m.role === "assistant").map(text)).toEqual([FILLER, FILLER]);
+			expect((await history(root)).some(e => JSON.stringify(e.model ?? []).includes("signed before reset"))).toBe(true);
+		} finally {
+			await harness.close(ctx);
+			s.narrow.close();
+		}
+	});
+
+	it("prepares a synthesis at the soft ceiling and swaps at a later run start with one atomic reset", async () => {
 		const s = await setup({ keepTail: true });
 		let reply = 0;
 		scripted(s, [() => fauxAssistantMessage(`REPLY-${++reply} ${FILLER}`)]);
@@ -109,7 +156,7 @@ describe("pi-narrow on pi-durable", () => {
 		const users = wire.filter((m) => m.role === "user").map(text);
 		expect(wire.find((m) => m.role === "user")).toEqual(s.wires[0]!.messages.find((m) => m.role === "user"));
 		expect(users[0]).toContain("UNO"); // anchorUser0: the first user message never changes
-		expect(users[1]).toContain("Conversational Prose Digest");
+		expect(users[1]).not.toContain("Conversational Prose Digest");
 		expect(users[1]).toContain("migrating a sliding window onto pi-durable");
 		expect(users.at(-1)).toContain("CUATRO");
 		expect(users.some((u) => u.startsWith("DOS"))).toBe(false); // aged out into the digest
@@ -121,7 +168,7 @@ describe("pi-narrow on pi-durable", () => {
 		const baton = await harness.snapshot(BatonStateDoc, root.id, ctx);
 		expect(baton?.epoch).toBe(1);
 		expect(text(baton?.anchorUser0 as never)).toContain("UNO");
-		expect(baton?.handoffSummary).toContain("Mechanical Ledger");
+		expect(baton?.handoffSummary).toBe(users[1]);
 		expect((await history(root)).filter((e) => ResetEntry.is(e))).toHaveLength(1);
 
 		// helper spend is attributed in the usage ledger, not hidden

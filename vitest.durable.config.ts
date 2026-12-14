@@ -2,14 +2,15 @@
  * Runs the pi-durable entry against the fork's SOURCE with the fork's own workspace aliases.
  * Needs a fork checkout set up with `.fork/install-tests.sh` (node_modules + build) at $PI_FORK_DIR or ../pi.
  */
+import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { mergeConfig } from "vite";
 import { defineConfig } from "vitest/config";
 
 const forkRoot = process.env.PI_FORK_DIR
 	? resolve(process.env.PI_FORK_DIR)
-	: fileURLToPath(new URL("../pi", import.meta.url));
+	: resolve(realpathSync(new URL("./node_modules/@earendil-works/pi-durable", import.meta.url)), "../..");
 
 export default defineConfig(async () => {
 	const { default: base } = (await import(pathToFileURL(resolve(forkRoot, "vitest.base.ts")).href)) as {

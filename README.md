@@ -1,10 +1,13 @@
 # pi-narrow
 
-A sliding context window for the JangMan-J fork of Pi. It uses the fork’s virtual-model APIs.
-Release tests use Pi 1.9.1 at fork revision `c63297e48080` and Node 22.19.0 or later. [Pi fork](https://github.com/JangMan-J/pi)
+A sliding context window for the [JangMan-J fork of Pi](https://github.com/JangMan-J/pi).
+The active model writes a handoff in the background while you keep working. After a swap, the model
+sees one handoff, the recent exchanges that fit the overlap budget, and anything that arrived while
+the handoff was being written. Pi keeps the session ID and full transcript.
 
-By default the extension starts considering a summary at 136k tokens and aims to keep about 30k tokens of recent history.
-It routes ordinary turns to the same physical model with a stable prompt prefix that the provider can cache.
+Use Node 22.19.0 or later and Pi fork release `next-63fd68746595` or a build containing
+[`0b690fffb`](https://github.com/JangMan-J/pi/commit/0b690fffb). The older `c63297e48080` build
+replays reasoning bound to the previous prefix. The Pi version number alone does not identify the fix.
 
 ## What it does
 
@@ -14,19 +17,36 @@ It routes ordinary turns to the same physical model with a stable prompt prefix 
    when the live file changed since the snapshot.
 2. **Stage.** An un-edited read rides one or two requests as `ModelRoute.ephemeralTail`, never in history, so the model
    edits from exact text without a recall round trip. A successful `edit`/`write` of that path evicts it.
-3. **Baton.** At the soft ceiling a background helper (default `meta/muse-ember-1.0`) digests the aged **prose only**:
-   user intent, corrections, trade-offs. File paths, SHAs, refs and Dealer status are never summarised; code renders
-   them in a *mechanical ledger* instead, so they cannot drift.
-4. **Swap.** At a turn boundary, Narrow can replace older history with `[ledger + digest]` and retain a verbatim
-   tail. At the hard ceiling it can use a fallback summary without a helper call. It keeps the current prefix when
-   the replacement would consume at least as much space. The tail includes turns that arrived during preparation.
-5. **Measure.** The first response after a swap reports the real prompt size. `status` shows predicted vs actual.
+3. **Synthesize.** At 136k input tokens by default, Narrow sends one separate request to the active physical
+   model. It includes the projected conversation, system prompt, tools, prior handoff, tool evidence and
+   valid reasoning blocks. Only the fork gets the extra instruction. It cannot execute tools, and its
+   messages don't enter chat. A fork uses the provider's normal token allowance and appears under `baton`
+   in usage accounting.
+4. **Swap.** At a later boundary, Narrow checks that the covered entries still match and that the result
+   saves space and fits the physical window. It rejects incomplete output, tool calls and obsolete results.
+   With a snapshot ending at entry 500, the byte limit applies to whole recent exchanges through 500.
+   Entries 501–535 stay in order, outside the budget. An active exchange stays together even if it exceeds
+   the budget. Retained history replays visible content without reasoning tied to the old prefix.
+5. **Recover.** At the hard threshold a usable handoff can still land. Otherwise Narrow cancels the pending
+   fork and tries a local fallback at the same cut using recent requests and operational records. It doesn't wait for
+   another call. The first response after a swap supplies the actual input size for `/window status`.
+
+### Editing the handoff
+
+Narrow seeds `~/.pi/agent/narrow/synthesis.md` from [the bundled prompt](synthesis.md) on the first
+synthesis. Edit it as plain Markdown. Each fork rereads it. A blank file uses the default without
+overwriting your file; deleting it restores the bundled prompt on next use. `PI_CODING_AGENT_DIR`
+relocates the settings, prompt and SQLite store together.
+
+The model decides what matters, including which decisions, corrections and failed attempts to preserve.
+Narrow adds missing recent artifact handles and live dealer counts. It doesn't expand artifacts or
+restore expired working slices. The next fork reads the current document and replaces it.
 
 ## Two entries, one engine (`src/engine/`)
 
 | Entry | Host | Swap decided at | Anchor |
 |---|---|---|---|
-| `index.ts` | stock-style pi extension, `/narrow` | `turn_end` (compaction entry) | none: the summary replaces `messages[0]` |
+| `index.ts` | stock-style pi extension, `/narrow` | `turn_end` (compaction entry) | no extra anchor; the handoff follows the system and tools |
 | `durable.ts` | `pi-durable` extension | run start (`beforeAgentStart` reset) | `BatonStateDoc.anchorUser0` retains the original first user message verbatim |
 
 ### What remains cacheable
@@ -41,9 +61,9 @@ opening message, that change can also invalidate the system prefix. A durable sw
 user message and places the summary after it. The provider can reuse the matching prefix up to the first change.
 On native Claude, durable also marks the end of that opening message when a cache breakpoint is free. This
 keeps it within reach even after a long tail pushes it outside Claude’s 20-block lookback. Later turns can
-build on the new prefix. The standalone summary helper requests no cache retention.
-The swap-size estimate counts total input tokens. On native Claude, `usage.cache_read_input_tokens` measures
-actual reuse. [Cache verification report](CACHE-REPORT.md#native-anthropic)
+build on the new prefix. The background request preserves session affinity but disables stateful
+continuation and requests SSE. A matching prefix makes cache reuse possible; provider-reported cache reads
+measure actual reuse. [Live measurements and serializer checks](CACHE-REPORT.md)
 
 ### Pi CLI extension
 
@@ -53,10 +73,14 @@ Install the npm release in the fork with `pi install npm:@jangmanj/pi-narrow`. F
 ```
 /narrow on                 wrap the current model as narrow/active
 /narrow off                back to the physical model; the extension goes inert (no virtual model, no spill/stage/swap, no writes); the tool set never changes
-/narrow status             window, helper, last swap predicted -> actual, spill, stage
-/narrow soft 136k | hard 180k | tail 30k | tail off
-/narrow baton meta/muse-ember-1.0 | same | auto      /narrow baton-thinking off|minimal|low
-/narrow spill on|off       /narrow stage on|off       /narrow swap
+/narrow status             thresholds, synthesis, last swap prediction and result, spill and stage
+/narrow soft 136k          start background synthesis at this many input tokens
+/narrow hard 180k          emergency threshold in input tokens
+/narrow tail 128k          overlap in bytes (128k = 128 KiB); tail off disables optional overlap
+/narrow output 8192        synthesis output token budget
+/narrow spill on|off       /narrow stage on|off
+/narrow swap               prepare now; adopt at a later turn boundary
+/window                    inspector and controls; /window refs lists stored artifacts
 ```
 
 ### pi-durable
@@ -71,11 +95,11 @@ const narrow = narrowDurable({ target, config: { softCeilingTokens: 136_000 } })
 const models = withVirtualModelRouting(baseModels, { models: [narrow.virtualModel] });
 registry.install(narrow.extension);
 await harness.root(ctx, { agent: { model: narrow.selection } });
-narrow.inspect(root.id);        // epoch, helper note, last swap probe, ledger
+narrow.inspect(root.id);        // epoch, synthesis status, last swap probe, ledger
 narrow.sealDealer(root.id, id); // Jing: drop a Dealer's slot when its Receipt seals
 ```
 
-Durable decides at run starts. Once enough older history can be reclaimed at the soft ceiling, it starts the helper
+Durable decides at run starts. Once enough older history can be reclaimed at the soft ceiling, it starts synthesis
 and applies the swap at a later run start. A large opening message can itself exceed the hard ceiling. Durable
 keeps that message verbatim and waits for later history to accumulate before cutting again. The host's
 `CompactionTask` also handles a single run that outgrows its window.
@@ -86,15 +110,21 @@ keeps that message verbatim and waits for later history to accumulate before cut
 
 | Key | Default | |
 |---|---|---|
-| `softCeilingTokens` | 136000 | start preparing the baton |
-| `hardCeilingTokens` | 180000 | zero-LLM fallback swap |
-| `keepRecentTokens`, `keepTail` | 30000, true | verbatim tail; `keepTail: false` is a clean baton |
-| `batonModel`, `batonThinkingLevel`, `batonMaxTokens` | `meta/muse-ember-1.0`, off, 1200 | helper; or `same` / `auto` |
+| `softCeilingTokens` | 136000 | start background synthesis |
+| `hardCeilingTokens` | 180000 | try the local fallback if needed |
+| `keepRecentBytes`, `keepTail` | 120000, true | UTF-8 payload budget for optional overlap; excludes signatures, tool metadata and system declarations |
+| `synthesisMaxTokens` | 8192 | output budget (including reasoning where applicable), capped by the model |
 | `spillEnabled`, `spillThresholdBytes` | true, 6 KiB | default per-tool threshold |
 | `readSpillThresholdBytes`, `searchSpillThresholdBytes` | 8 KiB, 4 KiB | read / grep-find-ls |
 | `stageReadSlices`, `maxStageBytes`, `sliceTtlTurns` | true, 48 KiB, 2 | ephemeral working set |
 
 Ceilings are clamped to the physical model's window (soft at most 70%, hard at most 82%).
+
+Version 1 settings load without modifying the file. The next settings save writes version 2.
+`keepRecentTokens` converts at four bytes per token unless `keepRecentBytes` is present. The former
+1,200-token helper default becomes 8,192; other `batonMaxTokens` values carry over. `batonModel` and
+`batonThinkingLevel` no longer select a helper: synthesis follows the active model and thinking level.
+The enabled flag, thresholds, spill settings and physical target carry over.
 
 ## Develop
 
@@ -130,9 +160,3 @@ for a separate approval for each pending action. To defer cleanup, run `npm run 
 Setup continues as soon as npm accepts the private stage. Leave the throwaway pending so an interrupted run can
 reuse it. If you already approved the publisher link, resume with `npm run bootstrap:npm -- --from 3`.
 Add `--with-cleanup` to include cleanup.
-
-## Not done
-
-- Native Claude and Fireworks request bodies were checked locally. Hosted cache-hit rates remain unmeasured.
-- No `/narrow` dock panel and no TUI row to expand a spilled result.
-- The seam-fork (`createCacheGuardedFork`) review job is not part of this package.

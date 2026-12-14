@@ -1,14 +1,13 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { convertToLlm, type ExtensionAPI, SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
+import { fauxAssistantMessage, fauxToolCall, type Message, type SimpleStreamOptions } from "@earendil-works/pi-ai";
 import piNarrow from "../index.ts";
 import {
 	calibrationRatio,
-	chooseKeepFrom,
 	projectSwapTokens,
-	type RawTurn,
 	swapErrorPct,
 } from "../src/engine/index.ts";
 
@@ -56,35 +55,6 @@ describe("swap projection math (same model, one tokenizer)", () => {
 	});
 });
 
-describe("chooseKeepFrom (the tail must cover exactly what the digest does not)", () => {
-	const t = (id: string, role: RawTurn["role"]): RawTurn => ({ id, role, text: id, estimatedTokens: 1, safeCutPoint: role === "user" });
-	const turns = [t("u1", "user"), t("a1", "assistant"), t("u2", "user"), t("a2", "assistant"), t("u3", "user"), t("a3", "assistant")];
-
-	it("honors a staged tail cut", () => {
-		expect(chooseKeepFrom({ stagedFirstKeptId: "u2", turns, midRun: false })).toBe("u2");
-	});
-	it("keeps from the first turn after the prep, so a reply that landed in the gap survives", () => {
-		// digest covers up to u2; a2 (the reply to u2) is in neither the digest nor a user-anchored tail
-		expect(chooseKeepFrom({ stagedFirstKeptId: null, preparedThroughId: "u2", turns, midRun: false })).toBe("a2");
-		expect(chooseKeepFrom({ stagedFirstKeptId: null, preparedThroughId: "a2", turns, midRun: false })).toBe("u3");
-	});
-	it("never starts the tail on an orphaned tool result", () => {
-		const withTools = [t("u1", "user"), t("a1", "assistant"), t("r1", "toolResult"), t("a2", "assistant")];
-		expect(chooseKeepFrom({ stagedFirstKeptId: null, preparedThroughId: "a1", turns: withTools, midRun: false })).toBe("a1");
-	});
-	it("mid-run also keeps the current exchange's user message", () => {
-		expect(chooseKeepFrom({ stagedFirstKeptId: null, preparedThroughId: "u3", turns, midRun: true })).toBe("u3");
-		expect(chooseKeepFrom({ stagedFirstKeptId: null, preparedThroughId: "u2", turns, midRun: true })).toBe("a2");
-	});
-	it("with no prep, keeps the current exchange mid-run and is a clean baton otherwise", () => {
-		expect(chooseKeepFrom({ stagedFirstKeptId: null, turns, midRun: true })).toBe("u3");
-		expect(chooseKeepFrom({ stagedFirstKeptId: null, turns, midRun: false })).toBeNull();
-	});
-	it("is a truly clean baton only when nothing is new and the run ended", () => {
-		expect(chooseKeepFrom({ stagedFirstKeptId: null, preparedThroughId: "a3", turns, midRun: false })).toBeNull();
-	});
-});
-
 // ── drive the real extension's handlers with a fake pi ──────────────────────
 
 const WORDS = "x".repeat(12_000); // ~3.4k tokens by pi's chars/3.5 estimate
@@ -100,7 +70,7 @@ function setup(config: Record<string, unknown>) {
 			enabled: true,
 			softCeilingTokens: 16_000,
 			hardCeilingTokens: 40_000,
-			keepRecentTokens: 4_000,
+			keepRecentBytes: 24_020,
 			lastTarget: { provider: "p", id: "m" },
 			...config,
 		}),
@@ -162,7 +132,7 @@ function setup(config: Record<string, unknown>) {
 				usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20 },
 			}),
 		},
-		sessionManager: { getBranch: () => [] },
+		sessionManager: { getBranch: () => [], getSessionId: () => "test-session" },
 		getContextUsage: () => ({ tokens: usageTokens, contextWindow: 1_000_000, percent: null }),
 		ui: { notify: (m: string) => notes.push(m) },
 	};
@@ -176,13 +146,13 @@ function setup(config: Record<string, unknown>) {
 		return { sourceEntry: { type: "message", id, message }, messages: [message] };
 	};
 	const turnEnd = (entries: any[], tokens: number, stopReason = "stop") => {
-		const last = [...entries].reverse().find((e) => e.sourceEntry.message.role === "assistant")!;
+		const last = [...entries].reverse().find((e) => e.sourceEntry.message?.role === "assistant")!;
 		return handlers.get("turn_end")!(
 			{
 				message: { ...last.sourceEntry.message, stopReason, usage: { input: tokens, cacheRead: 0, cacheWrite: 0 } },
 				messageEntryId: last.sourceEntry.id,
 				toolResults: [],
-				context: { contextEntries: entries },
+				context: { contextEntries: entries, llmMessages: convertToLlm(entries.flatMap((e) => e.messages)) },
 			},
 			ctx,
 		);
@@ -198,6 +168,7 @@ function setup(config: Record<string, unknown>) {
 		return notes.join("\n");
 	};
 	return {
+		dir,
 		user,
 		assistant,
 		turnEnd,
@@ -220,7 +191,7 @@ function setup(config: Record<string, unknown>) {
 	};
 }
 
-const settle = () => new Promise((r) => setTimeout(r, 25));
+const settle = () => new Promise<void>(resolve => setImmediate(resolve));
 
 describe("/window command", () => {
 	it("registers /window alongside /narrow and opens the inspector when UI is available", async () => {
@@ -324,11 +295,163 @@ describe("stock staged reads", () => {
 });
 
 describe("extension turn_end swap", () => {
-	it("prepares a baton at the soft ceiling, swaps at the next boundary, then measures the real result", async () => {
+	it("forks the projected tool boundary and preserves a later correction and tool exchange outside the overlap", async () => {
+		const h = setup({ keepRecentBytes: 512 });
+		const session = SessionManager.inMemory();
+		h.ctx.sessionManager = session;
+		const end = (reason = "stop") => h.turnEnd(session.buildSessionProjection().entries, 18_000, reason);
+		const pending = Promise.withResolvers<ReturnType<typeof fauxAssistantMessage>>();
+		const forks: { model: unknown; messages: Message[]; options: SimpleStreamOptions }[] = [];
+		h.ctx.modelRegistry.completeSimple = (model: unknown, context: { messages: Message[] }, options: SimpleStreamOptions) => {
+			forks.push({ model, messages: context.messages, options });
+			return pending.promise;
+		};
+		session.appendMessage({ role: "system", content: "Stable instructions", timestamp: 1, toolsAdded: [
+			{ name: "read", description: "Read", parameters: { type: "object", properties: {} } as never },
+		] });
+		session.appendMessage({ role: "user", content: WORDS + "original intent", timestamp: 2 });
+		session.appendMessage(fauxAssistantMessage(WORDS));
+		session.appendMessage({ role: "user", content: "Measure first", timestamp: 2 });
+		session.appendMessage(fauxAssistantMessage(WORDS.repeat(2)));
+		const kept = session.appendMessage({ role: "user", content: "Check the evidence", timestamp: 3 });
+		const tool = (id: string, evidence: string) => {
+			const call = { ...fauxToolCall("read", { path: id }), id };
+			session.appendMessage(fauxAssistantMessage([
+				{ type: "thinking", thinking: "valid before adoption", thinkingSignature: "s".repeat(1000) }, call,
+			], { stopReason: "toolUse" }));
+			session.appendMessage({ role: "toolResult", toolCallId: id, toolName: "read",
+				content: [{ type: "text", text: evidence }], isError: false, timestamp: 4 });
+		};
+		tool("first", "verified: ref:123456789abc");
+		const snapshot = convertToLlm(session.buildSessionProjection().messages);
+		expect(await end("toolUse")).toBeUndefined();
+		session.appendMessage({ role: "user", content: "Correction: do not publish " + WORDS, timestamp: 5 });
+		tool("second", "later evidence");
+		expect(await end("toolUse")).toBeUndefined();
+		expect(forks).toHaveLength(1);
+		const fork = forks[0]!;
+		expect(fork.messages.map(m => m.role)).toEqual([...snapshot.map(m => m.role), "user"]);
+		expect(fork.messages.slice(0, -1)).toEqual(snapshot);
+		expect(fork.model).toMatchObject({ provider: "p", id: "m" });
+		expect(fork.options).toMatchObject({ disableContinuation: true, transport: "sse", sessionId: session.getSessionId() });
+		pending.resolve(fauxAssistantMessage("Conclusions from evidence"));
+		await new Promise<void>(resolve => setImmediate(resolve));
+		session.appendMessage(fauxAssistantMessage("acknowledged"));
+		const draft = (await end()).entries[0];
+		expect(draft.firstKeptEntryId).toBe(kept);
+		session.appendCompaction(draft.summary, draft.firstKeptEntryId, 18_000);
+		const next = convertToLlm(session.buildSessionProjection().messages);
+		expect(next.map(m => m.role)).toEqual(["system", "user", "user", "assistant", "toolResult", "user", "assistant", "toolResult", "assistant"]);
+		expect(JSON.stringify(next[1])).toContain("Conclusions from evidence");
+		expect(next[2]).toEqual(snapshot[5]);
+		expect(next[4]).toEqual(snapshot[7]);
+		expect(next[5]?.content).toBe("Correction: do not publish " + WORDS);
+		expect(next[7]).toMatchObject({ toolCallId: "second", content: [{ text: "later evidence" }] });
+		expect(JSON.stringify(next)).not.toContain("valid before adoption");
+		expect(JSON.stringify(session.getBranch())).toContain("valid before adoption");
+	});
+
+	it("reloads the prompt and replaces the previous document rather than stacking it", async () => {
+		const h = setup({ keepTail: false, synthesisMaxTokens: 2048, batonModel: "other/model" });
+		const session = SessionManager.inMemory();
+		h.ctx.sessionManager = session;
+		h.ctx.routedModel = { thinkingLevel: "high" };
+		const forks: Message[][] = [];
+		const settings: SimpleStreamOptions[] = [];
+		h.ctx.modelRegistry.completeSimple = async (_model: unknown, context: { messages: Message[] }, opts: SimpleStreamOptions) => {
+			forks.push(context.messages);
+			settings.push(opts);
+			return fauxAssistantMessage("Document " + forks.length);
+		};
+		const turn = async (user: string) => {
+			session.appendMessage({ role: "user", content: user + WORDS, timestamp: Date.now() });
+			session.appendMessage(fauxAssistantMessage(WORDS));
+			return h.turnEnd(session.buildSessionProjection().entries, 18_000);
+		};
+		const cycle = async () => {
+			expect(await turn("prepare")).toBeUndefined();
+			await settle();
+			const draft = (await turn("after")).entries[0];
+			session.appendCompaction(draft.summary, draft.firstKeptEntryId, 18_000);
+		};
+		await cycle();
+		const path = join(h.dir, "narrow", "synthesis.md");
+		const original = readFileSync(path, "utf8");
+		expect(original).toContain("Write the handoff");
+		expect(forks[0]!.at(-1)?.content).toBe(original);
+		expect(settings[0]).toMatchObject({ reasoning: "high", maxTokens: 2048 });
+		writeFileSync(path, "Keep only unresolved questions.");
+		await cycle();
+		expect(forks[1]!.at(-1)?.content).toBe("Keep only unresolved questions.");
+		expect(JSON.stringify(forks[1])).toContain("Document 1");
+		const active = JSON.stringify(session.buildSessionProjection().messages);
+		expect(active).toContain("Document 2");
+		expect(active).not.toContain("Document 1");
+		expect(readFileSync(path, "utf8")).toBe("Keep only unresolved questions.");
+		writeFileSync(path, "  \n");
+		await cycle();
+		expect(forks[2]!.at(-1)?.content).toBe(original);
+		expect(readFileSync(path, "utf8")).toBe("  \n");
+	});
+
+	it.each(["context edit", "compaction", "branch"])("rejects a ready document after a %s even with overlap off", async change => {
+		const h = setup({ keepTail: false });
+		const session = SessionManager.inMemory();
+		h.ctx.sessionManager = session;
+		const first = session.appendMessage({ role: "user", content: WORDS, timestamp: 1 });
+		session.appendMessage(fauxAssistantMessage(WORDS));
+		await h.turnEnd(session.buildSessionProjection().entries, 18_000);
+		await settle();
+		expect(h.usage).toHaveLength(1);
+		if (change === "context edit") session.appendContextEdit(first, { content: "corrected " + WORDS });
+		if (change === "compaction") session.appendCompaction("different history", first, 18_000);
+		if (change === "branch") await h.fire("session_tree");
+		session.appendMessage({ role: "user", content: "new", timestamp: 3 });
+		session.appendMessage(fauxAssistantMessage("new reply"));
+		expect(await h.turnEnd(session.buildSessionProjection().entries, 19_000)).toBeUndefined();
+		expect(h.savedLedgers).toHaveLength(0);
+	});
+
+	it("aborts a slow fork at the hard limit and ignores a late completion", async () => {
+		const h = setup({ keepTail: false });
+		const pending = Promise.withResolvers<ReturnType<typeof fauxAssistantMessage>>();
+		const signals: AbortSignal[] = [];
+		h.ctx.modelRegistry.completeSimple = (_m: unknown, _c: unknown, opts: SimpleStreamOptions) => {
+			signals.push(opts.signal!);
+			return pending.promise;
+		};
+		const initial = [h.user("old"), h.assistant("old-answer", 18_000)];
+		await h.turnEnd(initial, 18_000);
+		const correction = [...initial, h.user("correction"), h.assistant("ack", 20_000)];
+		expect(await h.turnEnd(correction, 20_000)).toBeUndefined();
+		const grown = [...correction, h.user("now"), h.assistant("live", 41_000, "toolUse")];
+		const swap = await h.turnEnd(grown, 41_000, "toolUse");
+		expect(swap.entries[0]).toMatchObject({ firstKeptEntryId: "correction", summary: expect.stringContaining("burst-fallback") });
+		expect(signals).toHaveLength(1);
+		expect(signals[0]!.aborted).toBe(true);
+		pending.resolve(fauxAssistantMessage("obsolete result"));
+		await settle();
+		expect(h.usage).toHaveLength(0);
+		expect(await h.turnEnd(grown, 18_000)).toBeUndefined();
+	});
+
+	it.each(["length", "toolUse", "empty", "error", "aborted"] as const)("discards a %s response without adopting partial text", async kind => {
+		const h = setup({ keepTail: false });
+		h.ctx.modelRegistry.completeSimple = async () => kind === "empty" ? fauxAssistantMessage("  ")
+			: kind === "toolUse" ? fauxAssistantMessage([{ type: "text", text: "partial" }, fauxToolCall("write", {})])
+			: fauxAssistantMessage("partial", { stopReason: kind });
+		const entries = [h.user("old"), h.assistant("old-answer", 18_000)];
+		await h.turnEnd(entries, 18_000);
+		await settle();
+		const next = [...entries, h.user("now"), h.assistant("new", 41_000)];
+		expect((await h.turnEnd(next, 41_000)).entries[0].summary).toContain("burst-fallback");
+	});
+
+	it("prepares a synthesis at the soft ceiling, swaps at the next boundary, then measures the real result", async () => {
 		const h = setup({ keepTail: true });
 		const entries = [h.user("u1"), h.assistant("a1", 17_000), h.user("u2"), h.assistant("a2", 17_000), h.user("u3"), h.assistant("a3", 17_000)];
 
-		// soft ceiling crossed: helper starts, nothing swaps yet
+		// The fork starts at the soft ceiling; the foreground does not wait.
 		expect(await h.turnEnd(entries, 17_000)).toBeUndefined();
 		await settle();
 		expect(h.usage).toEqual([{
@@ -336,15 +459,15 @@ describe("extension turn_end swap", () => {
 			provider: "p",
 			model: "m",
 			usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20 },
-			note: expect.stringMatching(/^prose digest \d+ms$/),
+			note: expect.stringMatching(/^synthesis \d+ms$/),
 		}]);
 
-		// next boundary: the staged baton lands as a compaction entry that keeps a tail
+		// At the next boundary Pi can adopt the document with its overlap.
 		const swap = await h.turnEnd([...entries, h.user("u4"), h.assistant("a4", 18_000)], 18_000);
 		const draft = swap?.entries?.[0];
 		expect(draft.type).toBe("compaction");
-		expect(draft.firstKeptEntryId).not.toBeNull();
-		expect(draft.summary).toContain("Conversational Prose Digest");
+		expect(draft.firstKeptEntryId).toBe("u3");
+		expect(draft.summary).not.toContain("Mechanical Ledger");
 		expect(draft.summary).toContain("swaps the same model in place");
 
 		// pi reports unknown usage right after compaction; we show our projection instead of "?"
@@ -361,19 +484,19 @@ describe("extension turn_end swap", () => {
 		expect(measured).toMatch(/predicted \d+(\.\d)?k → actual 9k \([+-]?\d+% error\)/);
 	});
 
-	it("keeps undigested turns in clean-baton mode instead of dropping everything", async () => {
+	it("keeps post-snapshot turns when optional overlap is off", async () => {
 		const h = setup({ keepTail: false });
 		const prepped = [h.user("u1"), h.assistant("a1", 17_000), h.user("u2"), h.assistant("a2", 17_000)];
 		expect(await h.turnEnd(prepped, 17_000)).toBeUndefined();
 		await settle();
 
-		// two more exchanges landed while the helper ran; neither is in the digest
+		// Neither of these exchanges was part of the fork.
 		const grown = [...prepped, h.user("u3"), h.assistant("a3", 18_000), h.user("u4"), h.assistant("a4", 18_500)];
 		const swap = await h.turnEnd(grown, 18_500);
 		expect(swap.entries[0].firstKeptEntryId).toBe("u3");
 	});
 
-	it("burst fallback swaps with zero LLM calls and still keeps the in-flight exchange", async () => {
+	it("a hard-limit burst keeps the in-flight exchange without a model call", async () => {
 		const h = setup({ keepTail: false });
 		const entries = [h.user("old"), h.assistant("old-reply", 30_000), h.user("u1"), h.assistant("a1", 41_000, "toolUse")];
 		const swap = await h.turnEnd(entries, 41_000, "toolUse");
@@ -415,7 +538,8 @@ describe("extension turn_end swap", () => {
 			expect(await h.turnEnd(grown, tokens)).toBeUndefined();
 			await settle();
 			const draft = await h.turnEnd([...grown, h.user("again", "ok"), h.assistant("done", tokens, "stop", "ok")], tokens);
-			expect(draft?.entries[0].firstKeptEntryId).toBe("latest");
+			// The short "next" exchange and "latest" both fit within 24,020 bytes.
+			expect(draft?.entries[0].firstKeptEntryId).toBe("next");
 		}
 	});
 
@@ -424,6 +548,18 @@ describe("extension turn_end swap", () => {
 		const swap = await h.turnEnd([h.user("u", "hi"), h.assistant("reply", 41_000)], 41_000);
 		expect(swap?.entries[0].type).toBe("compaction");
 		expect(swap?.entries[0].firstKeptEntryId).toBeNull();
+	});
+
+	it("declines a fork that cannot fit its output and rejects an oversized active tail", async () => {
+		const h = setup({ keepTail: false });
+		h.ctx.modelRegistry.find("p", "m").contextWindow = 24_000;
+		const entries = [h.user("user", WORDS.repeat(5)), h.assistant("answer", 18_000)];
+		expect(await h.turnEnd(entries, 18_000)).toBeUndefined();
+		await settle();
+		expect(h.usage).toHaveLength(0);
+		const huge = [...entries, h.user("latest"), h.assistant("active", 21_000, "toolUse", WORDS.repeat(12))];
+		expect(await h.turnEnd(huge, 21_000, "toolUse")).toBeUndefined();
+		expect(h.savedLedgers).toHaveLength(0);
 	});
 
 	it("does nothing below the soft ceiling", async () => {

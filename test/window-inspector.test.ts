@@ -14,12 +14,11 @@ function sampleData(overrides: Partial<WindowInspectorData> = {}): WindowInspect
     contextWindow: 1_000_000,
     softCeilingTokens: 136_000,
     hardCeilingTokens: 180_000,
-    keepRecentTokens: 30_000,
+    keepRecentBytes: 131_072,
     keepTail: true,
     epoch: 2,
-    batonModel: "meta/muse-ember-1.0",
-    batonThinkingLevel: "off",
-    batonNote: "idle",
+    synthesisMaxTokens: 8192,
+    synthesisNote: "idle",
     spillEnabled: true,
     stageReadSlices: true,
     stagedCount: 1,
@@ -109,30 +108,32 @@ describe("WindowInspectorOverlay", () => {
     overlay.handleInput("\x1b[B");
     overlay.handleInput("\x1b[B");
     overlay.handleInput("\r");
-    for (let i = 0; i < 3; i++) overlay.handleInput("\x7f");
+    for (let i = 0; i < 4; i++) overlay.handleInput("\x7f");
     for (const ch of "off") overlay.handleInput(ch);
     overlay.handleInput("\r");
     await flush();
     expect(onConfigure).toHaveBeenLastCalledWith({ keepTail: false });
   });
 
-  it("cycles batonThinkingLevel and triggers forceSwap", async () => {
+  it("steps the byte overlap and output token budget independently, then prepares synthesis", async () => {
     const onConfigure = vi.fn(async (patch) => sampleData(patch));
-    const onForceSwap = vi.fn(async () => sampleData({ batonNote: "preparing via muse" }));
+    const onForceSwap = vi.fn(async () => sampleData({ synthesisNote: "preparing" }));
     const overlay = new WindowInspectorOverlay({ data: sampleData(), onConfigure, onForceSwap });
-
-    // Row 5 = Baton thinking
-    for (let i = 0; i < 5; i++) overlay.handleInput("\x1b[B");
-    overlay.handleInput(" ");
+    expect(overlay.render(100).join("\n")).toContain("128 KiB");
+    for (let i = 0; i < 3; i++) overlay.handleInput("\x1b[B");
+    overlay.handleInput("\x1b[C");
     await flush();
-    expect(onConfigure).toHaveBeenCalledWith({ batonThinkingLevel: "minimal" });
+    expect(onConfigure).toHaveBeenCalledWith({ keepRecentBytes: 262144, keepTail: true });
+    overlay.handleInput("\x1b[B");
+    overlay.handleInput("\x1b[C");
+    await flush();
+    expect(onConfigure).toHaveBeenCalledWith({ synthesisMaxTokens: 16384 });
 
-    // Row 11 = Force baton swap
     for (let i = 0; i < 6; i++) overlay.handleInput("\x1b[B");
     overlay.handleInput("\r");
     await flush();
     expect(onForceSwap).toHaveBeenCalledTimes(1);
-    expect(overlay.getData().batonNote).toBe("preparing via muse");
+    expect(overlay.getData().synthesisNote).toBe("preparing");
   });
 
   it("handles Kitty CSI-u digits, Left/Right preset stepping, and total refs badge", async () => {

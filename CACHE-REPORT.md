@@ -1,5 +1,34 @@
 # Pi Narrow cache review
 
+## Same-model synthesis
+
+December 14, 2026. Four synthetic stock Pi sessions used the `next-63fd68746595` SDK,
+`openai-codex/gpt-6.3-astra` at low reasoning, a 16k soft threshold, a 60k hard threshold and a 12,000-byte
+overlap budget. The opening inventory triggered synthesis. A foreground correction changed the inventory
+label from ORCHARD to BIRCH while the fork ran. The next turn adopted the result. The first post-swap
+reply used BIRCH in all four sessions. Each kept its session ID.
+
+Counts below are provider-reported cache reads / total prompt tokens. Adoption time measures the
+extension's `turn_end` handler returning the compaction draft, not Pi's subsequent commit or network latency.
+
+| Fork transport | Fork reads | Fork time | Adoption | First post-swap | Following turn |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Default | 0 / 20,336 | 7.35 s | 0.89 ms | 0 / 3,418 | 3,328 / 3,437 |
+| SSE probe | 20,096 / 20,336 | 7.94 s | 0.74 ms | 0 / 3,491 | 3,456 / 3,510 |
+| Default control | 0 / 20,334 | 8.52 s | 0.74 ms | 0 / 3,516 | 3,456 / 3,535 |
+| SSE in extension | 20,096 / 20,336 | 7.78 s | 0.79 ms | 0 / 3,435 | 0 / 3,454 |
+
+In the instrumented requests, the fork's serialized input began with the original input and the only
+other differing body field was `max_output_tokens`. With continuation disabled, Pi's Codex adapter
+uses a fresh session header for the isolated WebSocket but retains the foreground session header for SSE.
+Narrow now requests SSE for the fork only. These are individual observations, not a cache-hit guarantee.
+In the final run the correction finished in 2.61 s while synthesis was pending. The pre-swap prompt
+was 23,253 tokens. Hosted cache behavior on other providers wasn't measured.
+
+## Earlier helper and prefix tests
+
+The following results describe the older prose helper, including its different caching policy.
+
 December 11, 2026. The starting revision was `491480d`. Tests used Pi `1.9.1` from the fork release `next-c63297e48080`.
 
 Pi Narrow preserves the reusable prompt prefix across ordinary turns and on/off toggles after the extension has loaded. A window swap deliberately replaces part of the conversation. Before the fixes, some swaps discarded a reusable prefix and made the next request larger.
