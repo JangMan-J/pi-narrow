@@ -22,7 +22,7 @@ import {
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { expect, it, onTestFinished, vi } from "vitest";
-import piNarrow from "../index.ts";
+import piNarrow, { CHECKPOINT_GUIDELINE } from "../index.ts";
 import { createEmptyLedger, DEFAULT_CONFIG, SynthesisWindow, type CompleteFn } from "../src/engine/index.ts";
 
 async function fixture(settingsPatch: object = {}) {
@@ -34,7 +34,7 @@ async function fixture(settingsPatch: object = {}) {
 		vi.unstubAllEnvs();
 		rmSync(dir, { recursive: true, force: true });
 	});
-	writeFileSync(join(dir, "narrow.json"), JSON.stringify({ sliceTtlTurns: 1, checkpoints: false, ...settingsPatch }));
+	writeFileSync(join(dir, "narrow.json"), JSON.stringify({ sliceTtlTurns: 1, ...settingsPatch }));
 	const marker = "middle of the source fixture";
 	const lines = Array.from({ length: 500 }, (_, i) => `line ${i}: this line is deliberately long enough to spill`);
 	lines[239] = marker;
@@ -147,6 +147,7 @@ it("sends the same prefix on the fork, then recalls a spill from the compacted s
 	await session.prompt("/narrow on");
 	await session.prompt("Original intent " + "x".repeat(48_000));
 	await session.prompt("Read the file " + "y".repeat(30_000));
+	expect(JSON.stringify(foreground[0])).toContain(CHECKPOINT_GUIDELINE);
 	expect(forks).toHaveLength(1);
 	expect(forks[0]!.slice(0, -1)).toEqual(foreground[2]!.slice(0, -1));
 	expect(getCurrentTools(forks[0]!)).toEqual(getCurrentTools(foreground[1]!));

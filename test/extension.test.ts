@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { convertToLlm, type ExtensionAPI, SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fauxAssistantMessage, fauxToolCall, type Message, type SimpleStreamOptions } from "@earendil-works/pi-ai";
-import piNarrow from "../index.ts";
+import piNarrow, { CHECKPOINT_GUIDELINE } from "../index.ts";
 import {
 	calibrationRatio,
 	projectSwapTokens,
@@ -837,19 +837,6 @@ describe("extension turn_end swap", () => {
 		expect(JSON.stringify(session.buildSessionProjection().messages)).toContain("Epoch 2 idle cliff notes");
 	});
 
-	it("falls back to native thinking when the model emits no checkpoint tag", async () => {
-		const h = setup({ checkpoints: true });
-		await h.fire("session_start");
-		const msg = fauxAssistantMessage([
-			{ type: "thinking", thinking: "**Checking tokens**\n\nRuled out cache drift; the tail expired.", thinkingSignature: '{"id":"rs_1"}' },
-			{ type: "text", text: "answer" },
-		]);
-		const end = await h.fire("message_end", { message: msg });
-		expect(end).toBeUndefined(); // native thinking left untouched
-		const note = h.events.find(e => e.customType === "pi-narrow.checkpoint");
-		expect((note?.data as { summary?: string })?.summary).toContain("Ruled out cache drift");
-	});
-
 	it("delegates to normal Pi compaction at the hard cap when no usable synthesis is ready", async () => {
 		const h = setup({ keepTail: false });
 		await h.fire("session_start");
@@ -857,84 +844,33 @@ describe("extension turn_end swap", () => {
 		expect(decision).toEqual({ compact: true });
 	});
 
-	it("captures active-branch reasoning checkpoints off-wire and restores retained ones on swap", async () => {
-		const h = setup({ checkpoints: true, keepRecentTokens: 100 });
-		const session = SessionManager.inMemory();
-		h.ctx.sessionManager = session;
-		const forkInputs: Message[][] = [];
-		h.ctx.modelRegistry.completeSimple = async (_m: unknown, c: { messages: Message[] }) => {
-			forkInputs.push(c.messages);
-			return fauxAssistantMessage("Checkpoint-aware synthesis");
-		};
+	it("delivers the pivotal-understanding guideline via promptGuidelines only while active, without capturing thinking blocks", async () => {
+		const h = setup({});
 		await h.fire("session_start");
 		expect(h.route("prompt")).not.toHaveProperty("systemAppend");
+
 		const promptGuidelines = ["existing rule"];
 		await h.fire("before_agent_start", { systemPromptOptions: { promptGuidelines } });
-		expect(promptGuidelines).toEqual(["existing rule", expect.stringContaining("<narrow_checkpoint>")]);
-		// Re-running does not duplicate the guideline, and turning checkpoints off removes it.
+		expect(promptGuidelines).toEqual(["existing rule", CHECKPOINT_GUIDELINE]);
+		// Re-running does not duplicate the guideline.
 		await h.fire("before_agent_start", { systemPromptOptions: { promptGuidelines } });
 		expect(promptGuidelines).toHaveLength(2);
-		await h.run("checkpoints off");
+
+		// Turning Narrow off removes the guideline; turning it back on restores it.
+		await h.run("off");
 		await h.fire("before_agent_start", { systemPromptOptions: { promptGuidelines } });
 		expect(promptGuidelines).toEqual(["existing rule"]);
-		await h.run("checkpoints on");
+		await h.run("on");
 		await h.fire("before_agent_start", { systemPromptOptions: { promptGuidelines } });
-		expect(promptGuidelines).toHaveLength(2);
+		expect(promptGuidelines).toEqual(["existing rule", CHECKPOINT_GUIDELINE]);
 
-		session.appendMessage({ role: "system", content: "Base", timestamp: 1 });
-		session.appendMessage({ role: "user", content: "Investigate " + WORDS, timestamp: 2 });
-
-		const m1 = fauxAssistantMessage([
-			{ type: "thinking", thinking: "**Opaque**", thinkingSignature: '{"id":"rs_1"}' },
-			{ type: "text", text: "Checking next.\n\n<narrow_checkpoint>Confirmed hypothesis A from logs.</narrow_checkpoint>" },
+		// Finished assistant messages (including native thinking) are left untouched and emit no checkpoint entry.
+		const msg = fauxAssistantMessage([
+			{ type: "thinking", thinking: "**Checking tokens**\n\nRuled out cache drift; the tail expired.", thinkingSignature: '{"id":"rs_1"}' },
+			{ type: "text", text: "answer" },
 		]);
-		const end1 = await h.fire("message_end", { message: m1 });
-		expect(JSON.stringify(end1?.message)).not.toContain("<narrow_checkpoint>");
-		for (const ev of h.events.splice(0)) session.appendCustomEntry(ev.customType, ev.data);
-		const e1Id = session.appendMessage(end1?.message ?? m1);
-		await h.turnEnd(session.buildSessionProjection().entries, 10_000);
-		for (const ev of h.events.splice(0)) session.appendCustomEntry(ev.customType, ev.data);
-
-		// Record an off-branch checkpoint on a side branch, then branch back so only active-branch notes apply.
-		session.appendMessage({ role: "user", content: "abandoned branch", timestamp: 3 });
-		const sideId = session.appendMessage(fauxAssistantMessage("side"));
-		session.appendCustomEntry("pi-narrow.checkpoint", { entryId: sideId, epoch: 0, summary: "OFF_BRANCH_SECRET" });
-		session.branch(e1Id);
-		await h.fire("session_tree");
-
-		session.appendMessage({ role: "user", content: "step 2", timestamp: 4 });
-		const m2 = fauxAssistantMessage([
-			{ type: "text", text: "<narrow_checkpoint>Retained decision B in tail.</narrow_checkpoint>\n Applying fix." },
-		]);
-		const end2 = await h.fire("message_end", { message: m2 });
-		for (const ev of h.events.splice(0)) session.appendCustomEntry(ev.customType, ev.data);
-		const e2Id = session.appendMessage(end2?.message ?? m2);
-		// Normal projection before swap omits checkpoints from outbound wire messages!
-		expect(JSON.stringify(session.buildSessionProjection().messages)).not.toContain("Confirmed hypothesis A");
-		expect(JSON.stringify(session.buildSessionProjection().messages)).not.toContain("Retained decision B");
-
-		await h.turnEnd(session.buildSessionProjection().entries, 18_000);
-		for (const ev of h.events) session.appendCustomEntry(ev.customType, ev.data);
-		h.events.length = 0;
-		await settle();
-		// Fork received the active-branch off-wire checkpoint note, and excluded the abandoned branch!
-		expect(JSON.stringify(forkInputs[0])).toContain("Confirmed hypothesis A");
-		expect(JSON.stringify(forkInputs[0])).not.toContain("OFF_BRANCH_SECRET");
-
-		// Adopt swap: retained entry e2 gets its checkpoint restored at its position via context_edit!
-		session.appendMessage({ role: "user", content: "continue", timestamp: 5 });
-		session.appendMessage(fauxAssistantMessage("ok"));
-		const swap = await h.turnEnd(session.buildSessionProjection().entries, 19_000);
-		for (const d of swap?.entries ?? []) {
-			if (d.type === "compaction") session.appendCompaction(d.summary, d.firstKeptEntryId, 19_000, d.details);
-			if (d.type === "context_edit") session.appendContextEdit(d.targetId, d.replacement);
-		}
-		expect(e1Id).not.toBe(e2Id);
-		const postSwapWire = JSON.stringify(session.buildSessionProjection().messages);
-		expect(postSwapWire).toContain("Checkpoint-aware synthesis");
-		expect(postSwapWire).toContain("Retained decision B");
-		// The dropped span's checkpoint must survive mechanically even though the fork document omits it.
-		expect(postSwapWire).toContain("Confirmed hypothesis A");
-		expect(postSwapWire).not.toContain("OFF_BRANCH_SECRET");
+		const end = await h.fire("message_end", { message: msg });
+		expect(end).toBeUndefined();
+		expect(h.events.some(e => e.customType === "pi-narrow.checkpoint")).toBe(false);
 	});
 });

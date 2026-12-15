@@ -33,8 +33,6 @@ export interface NarrowConfig {
   maxStageBytes: number;
   /** Turns an un-edited read slice remains in ephemeralTail (default: 2). */
   sliceTtlTurns: number;
-  /** Capture per-turn foreground reasoning checkpoints off-wire and fold active-branch notes into swaps. */
-  checkpoints: boolean;
   /** Last physical model wrapped by narrow/active so startup restores accurate capabilities. */
   lastTarget?: NarrowTargetRef;
 }
@@ -65,7 +63,6 @@ export const DEFAULT_CONFIG: NarrowConfig = {
   spillRetentionBytes: 64 * 1024 * 1024,
   maxStageBytes: 49_152,
   sliceTtlTurns: 2,
-  checkpoints: true,
 };
 
 /** Soft ladder spans this fraction of the model window, lowest to highest. */
@@ -168,7 +165,6 @@ export function normalizeConfig(raw: ConfigInput | undefined): NarrowConfig {
     spillRetentionBytes: clampInt(src.spillRetentionBytes, DEFAULT_CONFIG.spillRetentionBytes, 1024 * 1024, 1024 * 1024 * 1024),
     maxStageBytes: clampInt(src.maxStageBytes, DEFAULT_CONFIG.maxStageBytes, 4_096, 262_144),
     sliceTtlTurns: clampInt(src.sliceTtlTurns, DEFAULT_CONFIG.sliceTtlTurns, 1, 8),
-    checkpoints: typeof src.checkpoints === "boolean" ? src.checkpoints : DEFAULT_CONFIG.checkpoints,
     ...(lastTarget ? { lastTarget } : {}),
   };
 }

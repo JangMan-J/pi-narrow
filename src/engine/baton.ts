@@ -46,8 +46,6 @@ export interface Boundary {
 	/** Includes host-specific wrapping and any re-emitted opening anchor. */
 	replacementTokens: (document: string) => number;
 	ephemeral?: string;
-	/** Active-branch reasoning checkpoint notes by assistant entry id; dropped-span notes are carried into the summary verbatim. */
-	checkpoints?: ReadonlyMap<string, string>;
 	/** When true, hard ceiling without a usable synthesis asks the host to run normal compaction instead of emergencySummary. */
 	delegateHardCompaction?: boolean;
 	complete: CompleteFn;
@@ -80,23 +78,6 @@ export type BoundaryDecision =
 	| { kind: "swap"; swap: Swap }
 	| { kind: "compact"; reason: string }
 	| undefined;
-
-/** Dropped-span checkpoint notes survive the swap verbatim, independent of what the synthesizer chose to restate. */
-function carryCheckpoints(
-	summary: string,
-	entries: readonly WindowEntry[],
-	cut: number,
-	checkpoints?: ReadonlyMap<string, string>,
-): string {
-	if (!checkpoints || checkpoints.size === 0) return summary;
-	const carried: string[] = [];
-	for (const entry of entries.slice(0, cut)) {
-		const note = checkpoints.get(entry.id);
-		if (note) carried.push(note);
-	}
-	if (carried.length === 0) return summary;
-	return summary + "\n\nReasoning checkpoints from earlier turns:\n" + carried.map(n => `- ${n}`).join("\n");
-}
 
 /** One in-flight or ready document per conversation. Launch and adoption are evaluated distinctly. */
 export class SynthesisWindow {
@@ -145,7 +126,7 @@ export class SynthesisWindow {
 	}
 
 	/** Adopt a ready document immediately if branch, model, snapshot, and physical space-saving fit hold. */
-	adoptReady(b: Pick<Boundary, "model" | "entries" | "tokens" | "ledger" | "estimate" | "replacementTokens" | "ephemeral" | "checkpoints">): Swap | undefined {
+	adoptReady(b: Pick<Boundary, "model" | "entries" | "tokens" | "ledger" | "estimate" | "replacementTokens" | "ephemeral">): Swap | undefined {
 		if (!this.validateActiveJob(b.model, b.entries)) return;
 		if (!this.job?.document) return;
 
@@ -153,7 +134,7 @@ export class SynthesisWindow {
 		const limit = b.model.contextWindow || Infinity;
 		const extra = estimateTextTokens(b.ephemeral ?? "");
 		const cut = this.job.cut;
-		const summary = carryCheckpoints(withReferences(this.job.document, b.ledger), b.entries, cut, b.checkpoints);
+		const summary = withReferences(this.job.document, b.ledger);
 		const projected = size.project(cut, b.replacementTokens(summary));
 
 		const rejectReason =
@@ -228,7 +209,7 @@ export class SynthesisWindow {
 			}
 			const users = entries.slice(0, cut).filter(isExchangeStart)
 				.map(e => blockText(e.messages.find(m => m.role === "user")?.content));
-			const summary = carryCheckpoints(emergencySummary(b.ledger, b.previous, users), entries, cut, b.checkpoints);
+			const summary = emergencySummary(b.ledger, b.previous, users);
 			const estimated = launchFit(cut, b.replacementTokens(summary), true);
 			if (typeof estimated === "string") {
 				this.hold("hard ceiling, fallback skipped: " + estimated);

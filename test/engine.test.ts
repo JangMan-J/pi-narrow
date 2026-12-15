@@ -19,7 +19,6 @@ import {
 	recordToolResult,
 	withReferences,
 	renderLedgerBlock,
-	extractCheckpoint,
 	hardRatioFor,
 	saveConfig,
 	selectCut,
@@ -50,18 +49,20 @@ describe("config", () => {
 		expect(c.keepRecentTokens).toBe(30_000);
 		expect(c.keepTail).toBe(true);
 		expect(c.synthesisMaxTokens).toBe(8192);
-		expect(c.checkpoints).toBe(true);
+		expect(c).not.toHaveProperty("checkpoints");
 	});
 	it("converts v1 tail tokens once without reusing the helper model or losing thresholds", () => {
 		const path = join(tmp(), "narrow.json");
 		writeFileSync(path, JSON.stringify({
 			version: 1, enabled: false, softCeilingTokens: 160000, hardCeilingTokens: 200000,
 			keepRecentTokens: 65000, batonModel: "another/provider", batonThinkingLevel: "low", batonMaxTokens: 1200,
+			checkpoints: true,
 		}));
 		const c = loadConfig(path);
 		expect(c).toMatchObject({ version: 2, enabled: false, softCeilingTokens: 160000,
 			keepRecentTokens: 65000, synthesisMaxTokens: 8192 });
 		expect(c).not.toHaveProperty("batonModel");
+		expect(c).not.toHaveProperty("checkpoints");
 		saveConfig(path, c);
 		expect(loadConfig(path)).toEqual(c);
 	});
@@ -285,32 +286,6 @@ describe("ledger and cut", () => {
 		expect(claudeSpill?.staged).toBe(true);
 		expect(stage.render()).toContain("fn50");
 		store.close();
-	});
-
-	it("extracts <narrow_checkpoint> off assistant text while leaving signed thinking and tool calls intact", () => {
-		const call = fauxToolCall("bash", { command: "ls" }, { id: "c1" });
-		const msg = fauxAssistantMessage([
-			{ type: "thinking", thinking: "**Heading**", thinkingSignature: '{"id":"rs_1"}' },
-			{ type: "text", text: "<narrow_checkpoint>Ruled out cache drift; checking staging TTL.</narrow_checkpoint>" },
-			call,
-		], { stopReason: "toolUse" });
-		const extracted = extractCheckpoint(msg);
-		expect(extracted?.summary).toBe("Ruled out cache drift; checking staging TTL.");
-		expect(extracted?.message.content).toEqual([
-			{ type: "thinking", thinking: "**Heading**", thinkingSignature: '{"id":"rs_1"}' },
-			call,
-		]);
-	});
-
-	it("extracts trailing <narrow_checkpoint> at the end of a reply and trims trailing whitespace", () => {
-		const msg = fauxAssistantMessage([
-			{ type: "text", text: "Final answer.\n\n<narrow_checkpoint>Checked manifest; no edits made.</narrow_checkpoint>" },
-		]);
-		const extracted = extractCheckpoint(msg);
-		expect(extracted?.summary).toBe("Checked manifest; no edits made.");
-		expect(extracted?.message.content).toEqual([
-			{ type: "text", text: "Final answer." },
-		]);
 	});
 });
 

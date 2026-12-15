@@ -1,7 +1,7 @@
 import type { EntryRenderer, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { replaceControlCharacters, Text } from "@earendil-works/pi-tui";
 import {
-	blockText, type CheckpointData, EMERGENCY_MARKER, formatBytes, formatTokens, isExchangeStart, replayBytes,
+	blockText, EMERGENCY_MARKER, formatBytes, formatTokens, isExchangeStart, replayBytes,
 	type Swap, type SwapProbe, type SynthesisEvent, type WindowEntry,
 } from "../engine/index.ts";
 
@@ -92,13 +92,6 @@ export const renderActivity: EntryRenderer<Activity> = ({ data }, _, theme) => {
 	const head = theme.fg(warning ? "warning" : "accent", `${warning ? "⚠" : "◆"} Narrow · ${plain(title)}`);
 	const body = detail ? theme.fg("muted", "\n  " + plain(detail).replaceAll("\n", "\n  ")) : "";
 	return new Text(head + body, 0, 0);
-};
-
-export const renderCheckpoint: EntryRenderer<CheckpointData> = ({ data }, _, theme) => {
-	if (!data?.summary) return;
-	const head = theme.fg("dim", "◇ Reasoning");
-	const body = theme.fg("muted", "  " + plain(data.summary).replaceAll("\n", "\n  "));
-	return new Text(`${head}\n${body}`, 1, 0);
 };
 
 export function activityOf(entry: SessionEntry) {

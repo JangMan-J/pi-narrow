@@ -45,7 +45,6 @@ export type WindowControlId =
   | "readSpillThresholdBytes"
   | "searchSpillThresholdBytes"
   | "spillRetentionBytes"
-  | "checkpoints"
   | "forceSwap";
 
 export const WINDOW_TABS: readonly { id: WindowTab; label: string }[] = [
@@ -87,7 +86,6 @@ export interface WindowInspectorData {
   readonly spillRetentionBytes?: number;
   readonly stagedCount: number;
   readonly stagedBytes: number;
-  readonly checkpoints?: boolean;
   readonly swapProbe?: SwapProbe;
   readonly refsTotalCount?: number;
   readonly refsTotalBytes?: number;
@@ -106,7 +104,6 @@ export type WindowConfigPatch = Partial<
     | "readSpillThresholdBytes"
     | "searchSpillThresholdBytes"
     | "spillRetentionBytes"
-    | "checkpoints"
   >
 >;
 
@@ -238,7 +235,6 @@ export function formatWindowRows(d: WindowInspectorData): InspectorRow[] {
     row("readSpillThresholdBytes", "bytes", "Spill read", formatBytes(spillRead), { rawBytes: spillRead }),
     row("searchSpillThresholdBytes", "bytes", "Spill search", formatBytes(spillSearch), { rawBytes: spillSearch }),
     row("spillRetentionBytes", "bytes", "Spill retention", formatBytes(retention), { rawBytes: retention }),
-    row("checkpoints", "toggle", "Reasoning notes", d.checkpoints ? "on" : "off"),
     row("forceSwap", "action", "Prepare synthesis", d.synthesisNote),
   ];
 }
@@ -481,7 +477,6 @@ export class WindowInspectorOverlay implements Component, Focusable {
     if (current.kind === "toggle") {
       if (current.id === "enabled") void this.applyConfigure({ enabled: !this.data.enabled });
       else if (current.id === "spillEnabled") void this.applyConfigure({ spillEnabled: !this.data.spillEnabled });
-      else if (current.id === "checkpoints") void this.applyConfigure({ checkpoints: !this.data.checkpoints });
       return;
     }
     if (current.id === "softCeilingTokens") {
@@ -517,7 +512,6 @@ export class WindowInspectorOverlay implements Component, Focusable {
     if (current.kind === "toggle") {
       if (current.id === "enabled") void this.applyConfigure({ enabled: !this.data.enabled });
       else if (current.id === "spillEnabled") void this.applyConfigure({ spillEnabled: !this.data.spillEnabled });
-      else if (current.id === "checkpoints") void this.applyConfigure({ checkpoints: !this.data.checkpoints });
       return;
     }
     if (current.kind === "action" && current.id === "forceSwap" && this.onForceSwap) {

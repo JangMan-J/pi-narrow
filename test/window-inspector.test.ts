@@ -25,7 +25,6 @@ function sampleData(overrides: Partial<WindowInspectorData> = {}): WindowInspect
     spillRetentionBytes: 64 * 1024 * 1024,
     stagedCount: 1,
     stagedBytes: 8_192,
-    checkpoints: true,
     refsTotalCount: 2,
     refsTotalBytes: 36_864,
     ...overrides,
@@ -81,7 +80,7 @@ describe("WindowInspectorOverlay", () => {
     expect(out).toContain("Sliding window");
     expect(out).toContain("Soft cap");
     expect(out).toContain("136k");
-    expect(out).toContain("Reasoning notes");
+    expect(out).not.toContain("Reasoning notes");
     expect(out).not.toContain("Stage read slices");
     expect(out).toContain("48k / 1M (5%)");
     expect(out).toContain("Ctrl+T on/off");
@@ -138,7 +137,7 @@ describe("WindowInspectorOverlay", () => {
     await flush();
     expect(onConfigure).toHaveBeenCalledWith({ synthesisMaxTokens: 16_384 });
 
-    for (let i = 0; i < 7; i++) overlay.handleInput("\x1b[B"); // row 10 force swap
+    for (let i = 0; i < 6; i++) overlay.handleInput("\x1b[B"); // row 9 force swap
     overlay.handleInput("\r");
     await flush();
     expect(onForceSwap).toHaveBeenCalledTimes(1);

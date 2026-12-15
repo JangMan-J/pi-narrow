@@ -1,11 +1,11 @@
 /** Pi extension: route to the selected physical model, spill tools and compact at turn boundaries. */
 import { existsSync, readFileSync } from "node:fs";
-import type { Api, AssistantMessage, Message, Model, ThinkingContent } from "@earendil-works/pi-ai";
+import type { Api, Message, Model } from "@earendil-works/pi-ai";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, ProjectedSessionEntry, SessionBoundaryDraft } from "@earendil-works/pi-coding-agent";
 import { convertToLlm, estimateTokens } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { ACTIVITY, activityOf, adoption, readActivity, renderActivity, renderCheckpoint, savings, type Activity, type WindowProbe } from "./src/tui/activity.ts";
+import { ACTIVITY, activityOf, adoption, readActivity, renderActivity, savings, type Activity, type WindowProbe } from "./src/tui/activity.ts";
 import { NarrowStatus } from "./src/tui/status.ts";
 import {
 	openWindowInspector,
@@ -15,10 +15,6 @@ import {
 } from "./src/tui/window-inspector.ts";
 import {
 	blockText,
-	buildRetainedCheckpointEdits,
-	CHECKPOINT_ENTRY,
-	CHECKPOINT_GUIDELINE,
-	CHECKPOINT_GUIDELINE_PREFIX,
 	closeDealer,
 	createEmptyLedger,
 	defaultArtifactsDbPath,
@@ -26,16 +22,13 @@ import {
 	defaultModelsStorePath,
 	EphemeralSliceStage,
 	effectiveWindowBounds,
-	extractCheckpoint,
 	formatBytes,
 	formatTokens,
-	injectCheckpointsForFork,
 	loadConfig,
 	type MechanicalLedger,
 	NarrowArtifactStore,
 	type NarrowConfig,
 	parseTokenCount,
-	readBranchCheckpoints,
 	recordToolResult,
 	saveConfig,
 	spillToolOutput,
@@ -43,7 +36,6 @@ import {
 	type Swap,
 	swapErrorPct,
 	SynthesisWindow,
-	transformStreamingCheckpointMarkdown,
 	type WindowEntry,
 } from "./src/engine/index.ts";
 
@@ -51,6 +43,9 @@ const VIRTUAL_PROVIDER = "narrow";
 const VIRTUAL_ID = "active";
 const VIRTUAL_API = "pi-virtual";
 const LEDGER_ENTRY = "pi-narrow.ledger";
+
+export const CHECKPOINT_GUIDELINE =
+	"Checkpoint the most pivotal moments of understanding briefly in your response (what clicked, why a key decision holds, or what disproved an alternative)—you may be asked to recount them later without earlier reasoning in context.";
 
 function storedCaps(target: { provider: string; id: string } | undefined) {
 	if (!target) return undefined;
@@ -73,14 +68,8 @@ export default function piNarrow(pi: ExtensionAPI) {
 	let latestCtx: ExtensionContext | undefined;
 	let lastTokens = 0;
 	let completedToolsInTurn = 0;
-	let pendingCheckpointSummary: string | undefined;
 
 	pi.registerEntryRenderer(ACTIVITY, renderActivity);
-	pi.registerEntryRenderer(CHECKPOINT_ENTRY, renderCheckpoint);
-	pi.registerMarkdownTransformer?.(
-		(markdown) => (config.enabled && config.checkpoints ? transformStreamingCheckpointMarkdown(markdown) : markdown),
-		{ messageTypes: ["assistant"] },
-	);
 	const appendSafe = (customType: string, data: unknown) => {
 		try {
 			pi.appendEntry(customType, data);
@@ -205,7 +194,6 @@ export default function piNarrow(pi: ExtensionAPI) {
 	pi.on("session_start", async (_e, ctx) => {
 		latestCtx = ctx;
 		completedToolsInTurn = 0;
-		pendingCheckpointSummary = undefined;
 		config = loadConfig(configPath);
 		stage.configure({ maxTotalBytes: config.maxStageBytes, ttlTurns: config.sliceTtlTurns });
 		stage.clear();
@@ -244,7 +232,6 @@ export default function piNarrow(pi: ExtensionAPI) {
 	pi.on("session_tree", (_e, ctx) => {
 		latestCtx = ctx;
 		completedToolsInTurn = 0;
-		pendingCheckpointSummary = undefined;
 		cancelSynthesis("branch changed");
 		stage.clear();
 		restoreLedger(ctx);
@@ -276,9 +263,9 @@ export default function piNarrow(pi: ExtensionAPI) {
 		const guidelines = event.systemPromptOptions?.promptGuidelines;
 		if (!Array.isArray(guidelines)) return;
 		for (let i = guidelines.length - 1; i >= 0; i--) {
-			if (guidelines[i]?.startsWith(CHECKPOINT_GUIDELINE_PREFIX)) guidelines.splice(i, 1);
+			if (guidelines[i] === CHECKPOINT_GUIDELINE) guidelines.splice(i, 1);
 		}
-		if (config.enabled && config.checkpoints && isNarrowSelected(ctx)) {
+		if (config.enabled && isNarrowSelected(ctx)) {
 			guidelines.push(CHECKPOINT_GUIDELINE);
 		}
 	});
@@ -286,7 +273,6 @@ export default function piNarrow(pi: ExtensionAPI) {
 	pi.on("turn_start", (_event, ctx) => {
 		latestCtx = ctx;
 		completedToolsInTurn = 0;
-		pendingCheckpointSummary = undefined;
 	});
 
 	// Yield an active multi-call batch or codemode loop once >=1 call finished and a synthesis is ready to swap.
@@ -308,31 +294,11 @@ export default function piNarrow(pi: ExtensionAPI) {
 		};
 	});
 
-	// Consume staged slices and extract off-wire reasoning checkpoints on a finished assistant reply.
-	// Appending CHECKPOINT_ENTRY here (before message_end finishes) splices ◇ Reasoning above the
-	// assistant reply and its tool calls in InteractiveMode before tools start executing.
+	// Consume staged slices on a finished assistant reply, before its tools can stage new reads.
 	pi.on("message_end", (event, ctx) => {
 		latestCtx = ctx;
 		if (!config.enabled || !isNarrowSelected(ctx) || event.message.role !== "assistant") return;
-		const assistant = event.message as AssistantMessage;
-		const ok = assistant.stopReason !== "error" && assistant.stopReason !== "aborted";
-		if (ok) stage.advanceTurn();
-		if (!config.checkpoints || !ok) return;
-		const extracted = extractCheckpoint(assistant);
-		let summary = extracted?.summary;
-		if (!summary) {
-			// Models that ignore the tag instruction still produce native reasoning; capture it so a note always lands.
-			const native = assistant.content
-				.filter((b): b is ThinkingContent => b.type === "thinking" && !b.redacted)
-				.map(b => b.thinking.trim())
-				.filter(Boolean)
-				.join("\n");
-			if (native) summary = native.slice(0, 600);
-		}
-		if (!summary) return;
-		pendingCheckpointSummary = summary;
-		appendSafe(CHECKPOINT_ENTRY, { epoch: ledger.epoch, summary });
-		return extracted ? { message: extracted.message } : undefined;
+		if (event.message.stopReason !== "error" && event.message.stopReason !== "aborted") stage.advanceTurn();
 	});
 
 	// ── spill + stage + ledger (tool_result runs before the result enters history) ──
@@ -420,28 +386,17 @@ export default function piNarrow(pi: ExtensionAPI) {
 		return refs;
 	};
 
-	const activeCheckpoints = (ctx: ExtensionContext, extra?: { entryId: string; summary: string }) => {
-		if (!config.checkpoints) return new Map<string, string>();
-		const branch = ctx.sessionManager.getBranch?.() ?? [];
-		const all = (ctx.sessionManager as { getEntries?: () => typeof branch }).getEntries?.();
-		const map = readBranchCheckpoints(branch, all);
-		if (extra) map.set(extra.entryId, extra.summary);
-		return map;
-	};
-
 	const buildSwapDrafts = (
 		ctx: ExtensionContext,
 		swap: Swap,
 		entries: WindowEntry[],
 		tokens: number,
-		checkpoints: ReadonlyMap<string, string>,
 	): SessionBoundaryDraft[] => {
 		const epoch = ledger.epoch + 1;
 		ledger = { ...ledger, epoch };
 		swapProbe = { epoch, before: tokens, estimated: swap.estimated, fallback: swap.fallback };
 		persistLedger();
 		monitor(ctx, tokens);
-		const retainedEdits = config.checkpoints ? buildRetainedCheckpointEdits(entries.slice(swap.cut), checkpoints) : [];
 		return [
 			{
 				type: "compaction",
@@ -449,7 +404,6 @@ export default function piNarrow(pi: ExtensionAPI) {
 				firstKeptEntryId: swap.firstKeptId,
 				details: { narrow: true, epoch },
 			},
-			...retainedEdits,
 			{
 				type: "custom",
 				customType: ACTIVITY,
@@ -468,14 +422,13 @@ export default function piNarrow(pi: ExtensionAPI) {
 			tokens,
 			ledger,
 			ephemeral: canStageSlices(model) ? stage.render() : undefined,
-			checkpoints: activeCheckpoints(ctx),
 			estimate: estimateTokens,
 			replacementTokens: summary => estimateTokens(convertToLlm([{
 				role: "compactionSummary", summary, timestamp: Date.now(), tokensBefore: tokens,
 			}])[0]!),
 		});
 		if (!swap) return;
-		return buildSwapDrafts(ctx, swap, entries, tokens, activeCheckpoints(ctx));
+		return buildSwapDrafts(ctx, swap, entries, tokens);
 	};
 
 	function tryIdleAdoption(ctx: ExtensionContext) {
@@ -495,18 +448,16 @@ export default function piNarrow(pi: ExtensionAPI) {
 		tokens: number,
 		active: boolean,
 		prepareOnly = false,
-		checkpoints: ReadonlyMap<string, string> = new Map(),
 	) => {
 		const model = resolveTarget(ctx);
 		if (!model || !config.enabled || !isNarrowSelected(ctx)) return;
 		const head = projected[0]?.sourceEntry;
 		const entries = projectEntries(projected);
-		const forkMessages = config.checkpoints ? injectCheckpointsForFork(entries, messages, checkpoints) : messages;
 		const decision = synthesis.decide({
 			config,
 			model,
 			entries,
-			messages: forkMessages,
+			messages,
 			tokens,
 			active,
 			ledger,
@@ -514,7 +465,6 @@ export default function piNarrow(pi: ExtensionAPI) {
 			thinkingLevel: ctx.routedModel?.thinkingLevel ?? ctx.thinkingLevel,
 			options: { sessionId: ctx.sessionManager.getSessionId() },
 			ephemeral: canStageSlices(model) ? stage.render() : undefined,
-			checkpoints,
 			delegateHardCompaction: true,
 			estimate: estimateTokens,
 			replacementTokens: summary => estimateTokens(convertToLlm([{
@@ -531,8 +481,6 @@ export default function piNarrow(pi: ExtensionAPI) {
 	pi.on("turn_end", (event, ctx) => {
 		latestCtx = ctx;
 		completedToolsInTurn = 0;
-		const capturedNote = pendingCheckpointSummary;
-		pendingCheckpointSummary = undefined;
 		if (!isNarrowSelected(ctx) || !config.enabled || event.message.role !== "assistant") return;
 		const msg = event.message;
 		if (msg.stopReason === "error" || msg.stopReason === "aborted") return;
@@ -548,18 +496,14 @@ export default function piNarrow(pi: ExtensionAPI) {
 		monitor(ctx, tokens);
 		if (tokens < bounds(ctx).softCeilingTokens && !synthesis.busy) return;
 		const active = msg.stopReason === "toolUse" || event.toolResults.length > 0 || event.continue;
-		const checkpoints = activeCheckpoints(
-			ctx,
-			capturedNote && event.messageEntryId ? { entryId: event.messageEntryId, summary: capturedNote } : undefined,
-		);
-		const result = evaluateBoundary(ctx, event.context.contextEntries, event.context.llmMessages, tokens, active, false, checkpoints);
+		const result = evaluateBoundary(ctx, event.context.contextEntries, event.context.llmMessages, tokens, active, false);
 		if (!result) return;
 		if (result.decision.kind === "compact") {
 			record({ kind: "compacting", reason: result.decision.reason });
 			monitor(ctx, tokens);
 			return { compact: true };
 		}
-		return { entries: buildSwapDrafts(ctx, result.decision.swap, result.entries, tokens, checkpoints) };
+		return { entries: buildSwapDrafts(ctx, result.decision.swap, result.entries, tokens) };
 	});
 
 	pi.on("agent_before_settle", (event, ctx) => {
@@ -592,7 +536,7 @@ export default function piNarrow(pi: ExtensionAPI) {
 			"synthesis   same model (low effort) • " + String(config.synthesisMaxTokens) + " output tokens • " + synthesis.note + " • epoch " + String(ledger.epoch),
 			"usage   " + readActivity(ctx.sessionManager.getBranch()).costs,
 			"spill   " + (config.spillEnabled ? "on" : "off") + " • default " + formatBytes(config.spillThresholdBytes) + " • read " + formatBytes(config.readSpillThresholdBytes) + " • search " + formatBytes(config.searchSpillThresholdBytes) + " • " + String(refStats.count) + " refs (" + formatBytes(refStats.totalBytes) + ") saved",
-			"stage   " + (canStageSlices(live) ? "on" : "n/a (provider-bound)") + " • " + String(stage.list().length) + " slice(s) " + formatBytes(stage.totalBytes()) + " • checkpoints " + (config.checkpoints ? "on" : "off"),
+			"stage   " + (canStageSlices(live) ? "on" : "n/a (provider-bound)") + " • " + String(stage.list().length) + " slice(s) " + formatBytes(stage.totalBytes()),
 		].join("\n");
 	};
 
@@ -632,7 +576,7 @@ export default function piNarrow(pi: ExtensionAPI) {
 		if (!config.enabled || !isNarrowSelected(ctx)) return;
 		const projection = ctx.sessionManager.buildSessionProjection();
 		const tokens = ctx.getContextUsage()?.tokens ?? lastTokens;
-		evaluateBoundary(ctx, projection.entries, convertToLlm(projection.messages), tokens, !ctx.isIdle(), true, activeCheckpoints(ctx));
+		evaluateBoundary(ctx, projection.entries, convertToLlm(projection.messages), tokens, !ctx.isIdle(), true);
 	};
 
 	const inspectorData = (ctx: ExtensionContext): WindowInspectorData => {
@@ -661,7 +605,6 @@ export default function piNarrow(pi: ExtensionAPI) {
 			spillRetentionBytes: config.spillRetentionBytes,
 			stagedCount: stage.list().length,
 			stagedBytes: stage.totalBytes(),
-			checkpoints: config.checkpoints,
 			...(swapProbe ? { swapProbe } : {}),
 			refsTotalCount: refStats.count,
 			refsTotalBytes: refStats.totalBytes,
@@ -671,9 +614,9 @@ export default function piNarrow(pi: ExtensionAPI) {
 	const bool = (v: string | undefined) => v === "on" || v === "true" || v === "1";
 
 	const windowCommand = {
-		description: "Sliding window: [inspect|activity|refs|synthesis|on|off|status|soft 136k|tail 30k|output 8192|spill on|off|checkpoints on|off|swap]",
+		description: "Sliding window: [inspect|activity|refs|synthesis|on|off|status|soft 136k|tail 30k|output 8192|spill on|off|swap]",
 		getArgumentCompletions: (prefix: string) =>
-			["inspect", "activity", "refs", "synthesis", "on", "off", "status", "soft ", "tail ", "output ", "spill ", "checkpoints ", "swap"]
+			["inspect", "activity", "refs", "synthesis", "on", "off", "status", "soft ", "tail ", "output ", "spill ", "swap"]
 				.filter((v) => v.startsWith(prefix.trim()))
 				.map((v) => ({ value: v, label: v })),
 		handler: async (args: string, ctx: ExtensionContext) => {
@@ -760,9 +703,6 @@ export default function piNarrow(pi: ExtensionAPI) {
 				case "spill":
 					update(ctx, { spillEnabled: bool(arg) });
 					return say("spill " + (config.spillEnabled ? "on" : "off"));
-				case "checkpoints":
-					update(ctx, { checkpoints: bool(arg) });
-					return say("checkpoints " + (config.checkpoints ? "on" : "off"));
 				case "swap": {
 					forceSwapNow(ctx);
 					return say("synthesis: " + synthesis.note + ". A ready document swaps immediately.");
@@ -776,7 +716,7 @@ export default function piNarrow(pi: ExtensionAPI) {
 				case "status":
 					return say(statusText(ctx));
 				default:
-					return say("Unknown /window argument \"" + trimmed + "\" (expected inspect | activity | refs | synthesis | on | off | status | soft | tail | output | spill | checkpoints | swap)", "warning");
+					return say("Unknown /window argument \"" + trimmed + "\" (expected inspect | activity | refs | synthesis | on | off | status | soft | tail | output | spill | swap)", "warning");
 			}
 		},
 	};
