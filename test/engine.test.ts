@@ -26,6 +26,7 @@ import {
 	spillThresholdForTool,
 	spillToolOutput,
 	supportsEphemeralStaging,
+	synthesisReasoning,
 } from "../src/engine/index.ts";
 
 const dirs: string[] = [];
@@ -322,5 +323,17 @@ describe("retention and window-scaled caps", () => {
 		// A smaller window rescales the whole ladder.
 		expect(softCeilingSteps(200_000)[0]).toBe(10_000);
 		expect(softCeilingSteps(200_000)[8]).toBe(140_000);
+	});
+
+	it("caps synthesis reasoning effort at medium without exceeding the active thinking level", () => {
+		expect(synthesisReasoning({ reasoning: true }, "high")).toBe("medium");
+		expect(synthesisReasoning({ reasoning: true }, "xhigh")).toBe("medium");
+		expect(synthesisReasoning({ reasoning: true }, "max")).toBe("medium");
+		expect(synthesisReasoning({ reasoning: true }, "medium")).toBe("medium");
+		expect(synthesisReasoning({ reasoning: true }, "low")).toBe("low");
+		expect(synthesisReasoning({ reasoning: true }, "minimal")).toBe("minimal");
+		expect(synthesisReasoning({ reasoning: true }, "off")).toBeUndefined();
+		expect(synthesisReasoning({ reasoning: true }, undefined)).toBe("medium");
+		expect(synthesisReasoning({ reasoning: false }, undefined)).toBeUndefined();
 	});
 });

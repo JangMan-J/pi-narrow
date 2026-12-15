@@ -24,6 +24,17 @@ export function synthesisPrompt(): string {
 	return bundled;
 }
 
+/** Cap synthesis reasoning at medium so forks have room to reconstruct understanding without high-effort latency. */
+export function synthesisReasoning(
+	model: Pick<Model<Api>, "reasoning">,
+	thinkingLevel: ModelThinkingLevel | undefined,
+): Exclude<ModelThinkingLevel, "off" | "high" | "xhigh" | "max"> | undefined {
+	if (thinkingLevel === "off") return undefined;
+	if (thinkingLevel === "minimal" || thinkingLevel === "low") return thinkingLevel;
+	if (thinkingLevel || model.reasoning) return "medium";
+	return undefined;
+}
+
 export type CompleteFn = (
 	model: Model<Api>,
 	context: { messages: Message[] },
@@ -252,14 +263,14 @@ export class SynthesisWindow {
 
 	private async run(job: Job, b: Boundary, prompt: string, maxTokens: number) {
 		const started = Date.now();
-		const useLowEffort = Boolean(b.model.reasoning || (b.thinkingLevel && b.thinkingLevel !== "off"));
+		const reasoning = synthesisReasoning(b.model, b.thinkingLevel);
 		// Keep the tool declarations and session cache key, but isolate continuation state.
 		// completeSimple is a single provider call, not an agent loop: no tools can run.
 		const response = await b.complete(b.model, {
 			messages: [...b.messages, { role: "user", content: prompt, timestamp: started }],
 		}, {
 			...b.options,
-			...(useLowEffort ? { reasoning: "low" } : {}),
+			...(reasoning ? { reasoning } : {}),
 			// Pi gives an isolated WebSocket a fresh routing id. SSE keeps session
 			// affinity without sharing the foreground socket or its continuation.
 			transport: "sse",

@@ -570,8 +570,10 @@ describe("extension turn_end swap", () => {
 		const path = join(h.dir, "narrow", "synthesis.md");
 		const original = readFileSync(path, "utf8");
 		expect(original).toContain("Write the handoff");
+		expect(original).toContain("Pivotal moments of understanding");
+		expect(original).toContain("Unstated reasoning behind the recent messages");
 		expect(forks[0]!.at(-1)?.content).toBe(original);
-		expect(settings[0]).toMatchObject({ reasoning: "low", maxTokens: 2048 });
+		expect(settings[0]).toMatchObject({ reasoning: "medium", maxTokens: 2048 });
 		writeFileSync(path, "Keep only unresolved questions.");
 		await cycle();
 		expect(forks[1]!.at(-1)?.content).toBe("Keep only unresolved questions.");
@@ -792,10 +794,10 @@ describe("extension turn_end swap", () => {
 
 		appendBatch(1, WORDS);
 		appendBatch(2, "step2-done");
-		// Crosses soft ceiling inside a single user exchange: launches low-effort synthesis at completed batch boundary!
+		// Crosses soft ceiling inside a single user exchange: launches synthesis (capped at medium effort) at completed batch boundary!
 		expect(await h.turnEnd(session.buildSessionProjection().entries, 18_000, "toolUse")).toBeUndefined();
 		expect(forks).toHaveLength(1);
-		expect(forks[0]?.reasoning).toBe("low");
+		expect(forks[0]?.reasoning).toBe("medium");
 
 		// While synthesis finishes during the next batch, completed step 1 runs, then step 2 yields cleanly!
 		await h.fire("turn_start", { turnIndex: 3, timestamp: 30 });

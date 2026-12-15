@@ -533,7 +533,7 @@ export default function piNarrow(pi: ExtensionAPI) {
 			"window  soft " + formatTokens(b.softCeilingTokens) + " • hard " + formatTokens(b.hardCeilingTokens) + " • tail " + (config.keepTail ? formatTokens(config.keepRecentTokens) : "off") + " • now " + nowText,
 			...(swapProbe ? ["swap    epoch " + String(swapProbe.epoch) + ": predicted " + formatTokens(swapProbe.estimated) + " → " + (swapProbe.actual !== undefined ? "actual " + formatTokens(swapProbe.actual) + " (" + (swapErrorPct(swapProbe)! >= 0 ? "+" : "") + String(swapErrorPct(swapProbe)) + "% error)" : "awaiting first response")] : []),
 			...(swapProbe ? ["savings predicted " + savings(swapProbe.before, swapProbe.estimated) + (swapProbe.actual !== undefined ? " • actual " + savings(swapProbe.before, swapProbe.actual) : "")] : []),
-			"synthesis   same model (low effort) • " + String(config.synthesisMaxTokens) + " output tokens • " + synthesis.note + " • epoch " + String(ledger.epoch),
+			"synthesis   same model (≤medium effort) • " + String(config.synthesisMaxTokens) + " output tokens • " + synthesis.note + " • epoch " + String(ledger.epoch),
 			"usage   " + readActivity(ctx.sessionManager.getBranch()).costs,
 			"spill   " + (config.spillEnabled ? "on" : "off") + " • default " + formatBytes(config.spillThresholdBytes) + " • read " + formatBytes(config.readSpillThresholdBytes) + " • search " + formatBytes(config.searchSpillThresholdBytes) + " • " + String(refStats.count) + " refs (" + formatBytes(refStats.totalBytes) + ") saved",
 			"stage   " + (canStageSlices(live) ? "on" : "n/a (provider-bound)") + " • " + String(stage.list().length) + " slice(s) " + formatBytes(stage.totalBytes()),
@@ -699,7 +699,7 @@ export default function piNarrow(pi: ExtensionAPI) {
 				}
 				case "baton":
 				case "baton-thinking":
-					return say("Synthesis uses the active model at low effort. /window output sets the token budget.");
+					return say("Synthesis uses the active model (capped at medium effort). /window output sets the token budget.");
 				case "spill":
 					update(ctx, { spillEnabled: bool(arg) });
 					return say("spill " + (config.spillEnabled ? "on" : "off"));

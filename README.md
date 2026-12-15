@@ -22,11 +22,13 @@ previous prefix. The Pi version number alone does not identify these fixes.
    `ModelRoute.ephemeralTail`, never in history, so the model edits from exact text without a recall round trip. A
    successful `edit`/`write` of that path evicts it. Staging is automatic wherever the provider allows it — there is
    no on/off toggle; on prefix-bound OpenAI Responses reasoning models it is skipped and `recall` is used instead.
-3. **Synthesize.** At 136k input tokens by default, Narrow sends one low-effort background request to the active
-   physical model for concise cliff notes. It includes the projected conversation, system prompt, tools, prior handoff,
-   tool evidence, and valid reasoning blocks. While Narrow is active, a prompt guideline asks the model to briefly
-   checkpoint pivotal moments of understanding in its replies so they stay in history if it needs to recount them later.
-   Synthesis cannot execute tools, and its messages don't enter chat. Usage appears under `baton`.
+3. **Synthesize.** At 136k input tokens by default, Narrow sends one background request (capped at medium reasoning
+   effort) to the active physical model for handoff notes. It includes the projected conversation, system prompt, tools,
+   prior handoff, tool evidence, and valid reasoning blocks. While Narrow is active, a prompt guideline asks the model
+   to briefly checkpoint pivotal moments of understanding in its replies, and the synthesis prompt asks it to recount
+   those pivotal moments and rescue unstated reasoning from pre-swap thinking blocks (including behind the retained
+   recent messages whose thinking blocks are stripped on swap). Synthesis cannot execute tools, and its messages don't
+   enter chat. Usage appears under `baton`.
 4. **Swap.** As soon as a synthesis is ready, Narrow yields any remaining calls in an active tool batch or `codemode`
    script cleanly after the current call finishes, or commits immediately if the session has settled idle. Completed
    tool batches and user turns are both legal cuts, so long autonomous runs can swap repeatedly without waiting for a
@@ -149,7 +151,7 @@ Ceilings are clamped to the physical model's window (soft at most 70%, hard at m
 Version 1 settings load without modifying the file. The next settings save writes version 2.
 `keepRecentBytes` (legacy bytes) converts at four bytes per token; `keepRecentTokens` is used as-is. The former
 1,200-token helper default becomes 8,192; other `batonMaxTokens` values carry over. `batonModel` and
-`batonThinkingLevel` no longer select a helper: synthesis follows the active model and thinking level.
+`batonThinkingLevel` no longer select a helper: synthesis follows the active model (capped at medium reasoning effort).
 The enabled flag, thresholds, spill settings and physical target carry over.
 
 ## Develop
